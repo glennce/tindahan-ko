@@ -3,7 +3,7 @@ import { useState, useEffect } from 'react';
 const emptyForm = {
   name: '', sku: '', category: '', cost_price: '', selling_price: '',
   stock_quantity: '', low_stock_threshold: '10', supplier: '',
-  units_per_pack: '', unit_label: ''
+  units_per_pack: '', unit_label: '', content_qty: '', content_unit: ''
 };
 
 function ProductModal({ isOpen, onClose, onSave, initialData, knownCategories = [], products = [] }) {
@@ -344,6 +344,34 @@ function ProductModal({ isOpen, onClose, onSave, initialData, knownCategories = 
             Optional — only fill this in for products sold by pack but tracked by individual pieces (e.g. cigarettes).
           </p>
           </>
+          )}
+          {!isCombo && (
+          <div className="border border-outline-variant rounded-lg p-3 bg-surface-container-low">
+            <p className="text-sm font-medium text-on-surface">Net content per unit <span className="font-normal text-on-surface-variant">(optional)</span></p>
+            <div className="grid grid-cols-2 gap-3 mt-2">
+              <div>
+                <input
+                  type="number" step="any" min="0"
+                  value={form.content_qty ?? ''}
+                  onChange={handleChange}
+                  name="content_qty"
+                  placeholder="e.g. 1000"
+                  className="w-full border border-outline-variant rounded-lg px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <input
+                  name="content_unit" value={form.content_unit ?? ''} onChange={handleChange}
+                  placeholder="e.g. ml"
+                  className="w-full border border-outline-variant rounded-lg px-3 py-2 text-sm"
+                />
+              </div>
+            </div>
+            <p className="text-xs text-on-surface-variant mt-2">
+              How much one stock unit holds — e.g. a 1L oil bottle: <strong>1000</strong> / <strong>ml</strong>.
+              The stock line then shows the real amount left (<strong>0.6 bottle ≈ 600 ml</strong>) instead of just a decimal.
+            </p>
+          </div>
           )}
           <div className="flex justify-end gap-2 pt-2">
             <button

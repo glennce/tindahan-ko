@@ -439,7 +439,9 @@ function Inventory() {
       const result = await res.json();
       if (!res.ok) throw new Error(result.error || 'Repack failed');
       fetchProducts();
-      showToast(`Repacked ${result.log.source_qty} ${result.log.source_name} → ${result.log.dest_qty} ${result.log.dest_name}`);
+      const destName = result.log.dest_name;
+      const costNote = result.log.dest_cost != null ? ` · ${destName} cost now ₱${Number(result.log.dest_cost).toFixed(2)}/pc` : '';
+      showToast(`Repacked ${result.log.source_qty} ${result.log.source_name} → ${result.log.dest_qty} ${destName}${costNote}`);
       return true;
     } catch (err) {
       showToast(err.message, 'error');

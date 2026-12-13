@@ -19,7 +19,9 @@ const p=require('./db');
         low_stock_threshold INTEGER DEFAULT 10,
         supplier TEXT,
         units_per_pack INTEGER,
-        unit_label VARCHAR(50)
+        unit_label VARCHAR(50),
+        content_qty NUMERIC,
+        content_unit VARCHAR(20)
       )`);
   await p.query(`CREATE TABLE IF NOT EXISTS customers (
         id SERIAL PRIMARY KEY,
@@ -153,9 +155,11 @@ const p=require('./db');
         dest_name TEXT NOT NULL,
         dest_qty NUMERIC NOT NULL,
         notes TEXT,
+        dest_cost NUMERIC,
         created_by INTEGER REFERENCES users(id),
         created_at TIMESTAMPTZ DEFAULT NOW()
       )`);
+  await p.query(`ALTER TABLE repack_logs ADD COLUMN IF NOT EXISTS dest_cost NUMERIC`);
   await p.query(`CREATE TABLE IF NOT EXISTS restock_logs (
         id SERIAL PRIMARY KEY,
         product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
@@ -171,6 +175,10 @@ const p=require('./db');
       )`);
   await p.query(`ALTER TABLE restock_logs ADD COLUMN IF NOT EXISTS batch_id TEXT`);
   await p.query(`ALTER TABLE sales ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id)`);
+  await p.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS content_qty NUMERIC`);
+  await p.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS content_unit VARCHAR(20)`);
+  // Old INTEGER stock columns can't hold fractional bulk (0.4 of a 1L bottle).
+  await p.query(`ALTER TABLE products ALTER COLUMN stock_quantity TYPE NUMERIC USING stock_quantity::numeric`);
   await p.query(`ALTER TABLE utang_transactions ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id)`);
   await p.query(`ALTER TABLE expenses ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id)`);
   console.log('migration done');

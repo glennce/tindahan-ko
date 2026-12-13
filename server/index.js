@@ -180,6 +180,13 @@ async function ensureDB() {
     // Ensure products has per-pack columns (deployed has them, local may not)
     await pool.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS units_per_pack INTEGER`);
     await pool.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS unit_label VARCHAR(50)`);
+    // Net content of ONE stock unit (e.g. 1L oil bottle = 1000 ml, 100ml sachet = 100 ml)
+    // so the UI can show what a fractional stock level really means: 0.6 bottle ≈ 600 ml.
+    await pool.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS content_qty NUMERIC`);
+    await pool.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS content_unit VARCHAR(20)`);
+    // Older DBs created stock_quantity as INTEGER. Bulk stock is repacked in
+    // fractions (0.4 of a 1L bottle → 4 plastics), so it must be NUMERIC.
+    await pool.query(`ALTER TABLE products ALTER COLUMN stock_quantity TYPE NUMERIC USING stock_quantity::numeric`);
     // Ensure sales has discount/subtotal/status if local DB is old (safe no-op if exists)
     await pool.query(`ALTER TABLE sales ADD COLUMN IF NOT EXISTS subtotal NUMERIC DEFAULT 0`);
     await pool.query(`ALTER TABLE sales ADD COLUMN IF NOT EXISTS discount_amount NUMERIC DEFAULT 0`);
@@ -249,10 +256,13 @@ async function ensureDB() {
         dest_name TEXT NOT NULL,
         dest_qty NUMERIC NOT NULL,
         notes TEXT,
+        -- Destination cost AFTER the repack (implied cost), NULL when untouched.
+        dest_cost NUMERIC,
         created_by INTEGER REFERENCES users(id),
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
     `);
+    await pool.query(`ALTER TABLE repack_logs ADD COLUMN IF NOT EXISTS dest_cost NUMERIC`);
     // Restock / stock-in history: every inventory restock is logged here.
     // One bulk Confirm = one batch_id, so multi-product deliveries read as a
     // single transaction-like entry with expandable line items.
@@ -493,6 +503,18 @@ app.delete('/api/users/:id', requireAuth, requireRole('owner'), async (req, res)
 // ---------------------------------------------------------------------------
 
 // Attaches `components: [...]` to every product row ([] = regular product).
+// Net content of one stock unit ("0.6 bottle ≈ 600 ml"). Optional — only used
+// to translate a fractional bulk stock level into real volume/weight.
+function cleanContentQty(v) {
+  if (v === undefined || v === null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+function cleanContentUnit(v) {
+  if (v === undefined || v === null || String(v).trim() === '') return null;
+  return String(v).trim().slice(0, 20);
+}
+
 async function withComponents(rows, client = pool) {
   if (rows.length === 0) return rows;
   const comps = await client.query(
@@ -693,7 +715,7 @@ app.get('/api/products/:id/associations', requireAuth, async (req, res) => {
 });
 
 app.post('/api/products', requireAuth, requireRole('owner'), async (req, res) => {
-  const { name, sku, category, cost_price, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label, components } = req.body;
+  const { name, sku, category, cost_price, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label, content_qty, content_unit, components } = req.body;
   const cleanSku = sku && sku.trim() !== '' ? sku.trim() : null;
   if (!name || selling_price === undefined) {
     return res.status(400).json({ error: 'Name and selling price are required' });
@@ -706,10 +728,10 @@ app.post('/api/products', requireAuth, requireRole('owner'), async (req, res) =>
     // if the form sends something else.
     const effectiveCost = cleaned.length > 0 ? await componentsCost(client, cleaned) : (cost_price || 0);
     const result = await client.query(
-      `INSERT INTO products (name, sku, category, cost_price, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      `INSERT INTO products (name, sku, category, cost_price, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label, content_qty, content_unit)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
        RETURNING *`,
-      [name, cleanSku, category, effectiveCost, selling_price, stock_quantity || 0, low_stock_threshold || 10, supplier, units_per_pack || null, unit_label || null]
+      [name, cleanSku, category, effectiveCost, selling_price, stock_quantity || 0, low_stock_threshold || 10, supplier, units_per_pack || null, unit_label || null, cleanContentQty(content_qty), cleanContentUnit(content_unit)]
     );
     if (cleaned.length > 0) await replaceComponents(client, result.rows[0].id, cleaned);
     await client.query('COMMIT');
@@ -742,7 +764,7 @@ app.get('/api/products/:id', requireAuth, async (req, res) => {
 
 // Update a product
 app.put('/api/products/:id', requireAuth, requireRole('owner'), async (req, res) => {
-  const { name, sku, category, cost_price, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label, components } = req.body;
+  const { name, sku, category, cost_price, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label, content_qty, content_unit, components } = req.body;
   const cleanSku = sku && sku.trim() !== '' ? sku.trim() : null;
   const productId = Number(req.params.id);
   const client = await pool.connect();
@@ -757,10 +779,11 @@ app.put('/api/products/:id', requireAuth, requireRole('owner'), async (req, res)
       `UPDATE products
        SET name = $1, sku = $2, category = $3,
            cost_price = COALESCE($4, cost_price, 0), selling_price = $5,
-           stock_quantity = COALESCE($6, stock_quantity), low_stock_threshold = $7, supplier = $8, units_per_pack = $9, unit_label = $10
-       WHERE id = $11
+           stock_quantity = COALESCE($6, stock_quantity), low_stock_threshold = $7, supplier = $8, units_per_pack = $9, unit_label = $10,
+           content_qty = $11, content_unit = $12
+       WHERE id = $13
        RETURNING *`,
-      [name, cleanSku, category, effectiveCost, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label, productId]
+      [name, cleanSku, category, effectiveCost, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label, cleanContentQty(content_qty), cleanContentUnit(content_unit), productId]
     );
     if (result.rows.length === 0) throw new Error('Product not found');
     if (cleaned) await replaceComponents(client, productId, cleaned);
@@ -2688,10 +2711,12 @@ app.get('/api/restock-logs', requireAuth, requireRole('owner'), async (req, res)
 });
 
 // --- Repack / convert: turn units of one product into units of another ---
-// e.g. 2 packs of 1/4 Sugar -> 15 pcs of P2 Sugar, or 1 twin-pack coffee -> 2 singles.
-// Atomic: deducts source, adds destination, logs to repack_logs (costs untouched).
+// e.g. 2 packs of 1/4 Sugar -> 15 pcs of P2 Sugar, 1 twin-pack coffee -> 2 singles,
+// or 0.4 of a 1L oil bottle -> 4 x 100ml plastics (partial, repeatable until depleted).
+// Atomic: deducts source, adds destination, optionally re-costs the destination,
+// and logs everything to repack_logs.
 app.post('/api/products/repack', requireAuth, requireRole('owner'), async (req, res) => {
-  const { source_product_id, source_qty, dest_product_id, dest_qty, notes } = req.body;
+  const { source_product_id, source_qty, dest_product_id, dest_qty, notes, update_dest_cost, dest_cost_price } = req.body;
   const useQty = Number(source_qty);
   const makeQty = Number(dest_qty);
   const srcId = Number(source_product_id);
@@ -2701,6 +2726,16 @@ app.post('/api/products/repack', requireAuth, requireRole('owner'), async (req, 
   if (srcId === dstId) return res.status(400).json({ error: 'Source and destination must be different products' });
   if (!Number.isFinite(useQty) || useQty <= 0) return res.status(400).json({ error: 'Quantity used must be greater than 0' });
   if (!Number.isFinite(makeQty) || makeQty <= 0) return res.status(400).json({ error: 'Quantity produced must be greater than 0' });
+
+  // Destination cost on repack: an explicit override when the form sends one,
+  // otherwise the implied cost (source used × source cost ÷ pieces made).
+  const hasOverride = dest_cost_price !== undefined && dest_cost_price !== null && dest_cost_price !== '';
+  if (update_dest_cost && hasOverride) {
+    const n = Number(dest_cost_price);
+    if (!Number.isFinite(n) || n < 0) {
+      return res.status(400).json({ error: 'Destination cost must be a number of 0 or more' });
+    }
+  }
 
   const client = await pool.connect();
   try {
@@ -2716,18 +2751,27 @@ app.post('/api/products/repack', requireAuth, requireRole('owner'), async (req, 
     if (Number(src.stock_quantity) < useQty) {
       throw new Error(`Not enough ${src.name} — only ${src.stock_quantity} in stock.`);
     }
+    // Implied cost is computed from the LIVE source cost inside the transaction,
+    // so a stale form can't push a wrong number.
+    const appliedCost = !update_dest_cost
+      ? null
+      : hasOverride
+        ? Math.round(Number(dest_cost_price) * 10000) / 10000
+        : Math.round(((useQty * Number(src.cost_price || 0)) / makeQty) * 10000) / 10000;
     const updSrc = await client.query(
       `UPDATE products SET stock_quantity = stock_quantity - $1 WHERE id = $2 RETURNING *`,
       [useQty, srcId]
     );
     const updDst = await client.query(
-      `UPDATE products SET stock_quantity = stock_quantity + $1 WHERE id = $2 RETURNING *`,
-      [makeQty, dstId]
+      appliedCost === null
+        ? `UPDATE products SET stock_quantity = stock_quantity + $1 WHERE id = $2 RETURNING *`
+        : `UPDATE products SET stock_quantity = stock_quantity + $1, cost_price = $3 WHERE id = $2 RETURNING *`,
+      appliedCost === null ? [makeQty, dstId] : [makeQty, dstId, appliedCost]
     );
     const log = await client.query(
-      `INSERT INTO repack_logs (source_product_id, source_name, source_qty, dest_product_id, dest_name, dest_qty, notes, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-      [srcId, src.name, useQty, dstId, dst.name, makeQty, notes || null, req.user.id]
+      `INSERT INTO repack_logs (source_product_id, source_name, source_qty, dest_product_id, dest_name, dest_qty, notes, dest_cost, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+      [srcId, src.name, useQty, dstId, dst.name, makeQty, notes || null, appliedCost, req.user.id]
     );
     await client.query('COMMIT');
     res.status(201).json({ source: updSrc.rows[0], dest: updDst.rows[0], log: log.rows[0] });
@@ -2742,10 +2786,21 @@ app.post('/api/products/repack', requireAuth, requireRole('owner'), async (req, 
 
 app.get('/api/repack-logs', requireAuth, requireRole('owner'), async (req, res) => {
   try {
+    // Optional pair filter: the repack form asks for the last ratio of THIS
+    // source → destination pair so it can prefill "how many pieces does this make".
+    const srcId = Number(req.query.source_id);
+    const dstId = Number(req.query.dest_id);
+    const filtered = Number.isInteger(srcId) && srcId > 0 && Number.isInteger(dstId) && dstId > 0 && srcId !== dstId;
     const result = await pool.query(
-      `SELECT rl.*, u.name AS created_by_name FROM repack_logs rl
-       LEFT JOIN users u ON u.id = rl.created_by
-       ORDER BY rl.created_at DESC LIMIT 30`
+      filtered
+        ? `SELECT rl.*, u.name AS created_by_name FROM repack_logs rl
+           LEFT JOIN users u ON u.id = rl.created_by
+           WHERE rl.source_product_id = $1 AND rl.dest_product_id = $2
+           ORDER BY rl.created_at DESC, rl.id DESC LIMIT 5`
+        : `SELECT rl.*, u.name AS created_by_name FROM repack_logs rl
+           LEFT JOIN users u ON u.id = rl.created_by
+           ORDER BY rl.created_at DESC, rl.id DESC LIMIT 30`,
+      filtered ? [srcId, dstId] : []
     );
     res.json(result.rows);
   } catch (err) {

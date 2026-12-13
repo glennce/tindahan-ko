@@ -1,12 +1,26 @@
+// Net content of one stock unit (products.content_qty + content_unit, e.g.
+// 1L oil bottle = 1000 ml). Returns null when the product doesn't declare one.
+export function formatContent(product, qty = product?.stock_quantity) {
+  const perUnit = Number(product?.content_qty);
+  const unit = product?.content_unit;
+  if (!(perUnit > 0) || !unit) return null;
+  const total = Math.round(Number(qty) * perUnit * 1000) / 1000;
+  return `≈${total} ${unit}`;
+}
+
 export function formatStock(product) {
-  const { stock_quantity, units_per_pack, unit_label } = product;
+  // NUMERIC columns arrive from Postgres as strings — coerce once, here.
+  const stock_quantity = Number(product.stock_quantity);
+  const { units_per_pack, unit_label } = product;
+  const content = formatContent(product);
   if (units_per_pack && unit_label) {
     const packs = Math.floor(stock_quantity / units_per_pack);
     const leftover = stock_quantity % units_per_pack;
     const leftoverText = leftover > 0 ? `, ${leftover} loose ${unit_label}${leftover === 1 ? '' : 's'}` : '';
-    return `${packs} pack${packs === 1 ? '' : 's'}${leftoverText} (${stock_quantity} ${unit_label}${stock_quantity === 1 ? '' : 's'} total)`;
+    const base = `${packs} pack${packs === 1 ? '' : 's'}${leftoverText} (${stock_quantity} ${unit_label}${stock_quantity === 1 ? '' : 's'} total)`;
+    return content ? `${base} · ${content}` : base;
   }
-  return `${stock_quantity} pcs`;
+  return content ? `${stock_quantity} pcs · ${content}` : `${stock_quantity} pcs`;
 }
 
 /* ---- shared report helpers (Reports, Shift, Utang) ---- */

@@ -151,14 +151,14 @@ function StockInModal({ isOpen, onClose, onSave, products }) {
                     {Number(quantity) > 0 && !Number(looseUnits) && ` (${Number(quantity)} packs)`}
                     {!Number(quantity) && Number(looseUnits) > 0 && ` (${Number(looseUnits)} loose)`}
                     <br />
-                    New stock level: <span className="font-medium text-on-surface">{selectedProduct.stock_quantity + (Number(quantity) || 0) * selectedProduct.units_per_pack + (Number(looseUnits) || 0)} {selectedProduct.unit_label}s</span>
+                    New stock level: <span className="font-medium text-on-surface">{Number(selectedProduct.stock_quantity) + (Number(quantity) || 0) * selectedProduct.units_per_pack + (Number(looseUnits) || 0)} {selectedProduct.unit_label}s</span>
                   </>
                 ) : (
                   <>
                     Adding <span className="font-medium text-on-surface">{(Number(quantity) || 0) + (Number(looseUnits) || 0)} pcs</span>
                     {Number(quantity) > 0 && Number(looseUnits) > 0 && ` (${Number(quantity)} packs + ${Number(looseUnits)} loose)`}
                     <br />
-                    New stock level: <span className="font-medium text-on-surface">{selectedProduct.stock_quantity + (Number(quantity) || 0) + (Number(looseUnits) || 0)} pcs</span>
+                    New stock level: <span className="font-medium text-on-surface">{Number(selectedProduct.stock_quantity) + (Number(quantity) || 0) + (Number(looseUnits) || 0)} pcs</span>
                   </>
                 )}
               </p>
