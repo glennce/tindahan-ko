@@ -1,11 +1,12 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { apiFetch } from '../api';
-import { TrendingUp, Activity, Package, CreditCard, Receipt, Download, AlertTriangle } from 'lucide-react';
+import { TrendingUp, Activity, Package, CreditCard, Receipt, Download, AlertTriangle, ClipboardCheck, Wallet } from 'lucide-react';
 import { formatStock, pctChange, downloadCsv, today, firstOfMonth, manilaIsoDate } from '../utils';
 import StatCard from '../components/StatCard';
 import { useToast } from '../context/ToastContext';
 
 const TABS = [
+  { key: 'eod', label: 'End of Day', icon: ClipboardCheck },
   { key: 'sales', label: 'Sales', icon: TrendingUp },
   { key: 'profit', label: 'Profit', icon: Activity },
   { key: 'losses', label: 'Losses', icon: AlertTriangle },
@@ -342,8 +343,13 @@ function Reports() {
   const [activeTab, setActiveTab] = useState('sales');
   const [start, setStart] = useState(firstOfMonth());
   const [end, setEnd] = useState(today());
+  const [eodDate, setEodDate] = useState(today());
   const [activePreset, setActivePreset] = useState('thisMonth');
   const [data, setData] = useState(null);
+  // Monotonic id for the latest report request: a slow response for the
+  // previous tab/date must not overwrite the one now on screen (it used to
+  // crash End of Day by feeding it the Sales payload).
+  const requestRef = useRef(0);
 
   const applyPreset = (key) => {
     const t = new Date();
@@ -370,25 +376,72 @@ function Reports() {
 
   const loadReport = () => {
     if (activeTab === 'product') return;
+    const id = ++requestRef.current;
     setData(null);
-    apiFetch(`/reports/${activeTab}?start=${start}&end=${end}`)
+    // End of Day is a single date, not a range.
+    const qs = activeTab === 'eod' ? `date=${eodDate}` : `start=${start}&end=${end}`;
+    apiFetch(`/reports/${activeTab}?${qs}`)
       .then((res) => res.json())
-      .then(setData);
+      .then((json) => { if (id === requestRef.current) setData(json); })
+      .catch(() => {});
   };
 
   const selectTab = (key) => {
+    // Invalidate whatever is still in flight for the previous tab.
+    requestRef.current += 1;
     setData(null);
     setActiveTab(key);
   };
 
   useEffect(() => {
     loadReport();
-  }, [activeTab, start, end]);
+  }, [activeTab, start, end, eodDate]);
 
   const handleExportCsv = () => {
     if (!data || activeTab === 'product') return;
     let rows = [];
-    if (activeTab === 'sales') {
+    if (activeTab === 'eod') {
+      const c = data.cash || {};
+      const s = data.sales || {};
+      const cap = data.capital || {};
+      const p = data.profit || {};
+      const inv = data.inventory || {};
+      const f = (n) => Number(n ?? 0).toFixed(2);
+      rows = [
+        ['End of Day', data.date],
+        ['SALES', ''],
+        ['Orders', s.orders ?? 0],
+        ['Units sold', s.units ?? 0],
+        ['Total sales', f(s.total)],
+        ['Cash sales', f(s.cash)],
+        ['GCash sales', f(s.gcash)],
+        ['Credit (utang) sales', f(s.credit)],
+        ['Cash utang payments', f(s.utang_payments_cash)],
+        ['GCash utang payments', f(s.utang_payments_gcash)],
+        ['CASH COUNT', ''],
+        ['Cash sales', f(c.sales)],
+        ['Cash utang payments', f(c.utang_payments)],
+        ['Expected cash', f(c.expected)],
+        ['Cash expenses', f(c.expenses)],
+        ['Actual counted', c.counted == null ? 'Not counted' : f(c.counted)],
+        ['Difference (shortage/excess)', c.difference == null ? '—' : f(c.difference)],
+        ['CAPITAL', ''],
+        ['Capital for items sold', f(cap.sold_cogs)],
+        ['Restock purchases', f(cap.restock_purchases)],
+        ['PROFIT', ''],
+        ['Gross profit', f(p.gross)],
+        ['Operating expenses', f(p.operating_expenses)],
+        ['Net profit', f(p.net)],
+        ['Profit taken home', f(p.taken)],
+        ['Available to take', f(p.available)],
+        ['INVENTORY DIFFERENCES', ''],
+        ['Counts made', inv.counts ?? 0],
+        ['Shortage (units)', inv.shortage_units ?? 0],
+        ['Shortage value', f(inv.shortage_value)],
+        ['Overage (units)', inv.overage_units ?? 0],
+        ['Overage value', f(inv.overage_value)],
+      ];
+    } else if (activeTab === 'sales') {
       rows = [['Date', 'Total'], ...data.trend.map((t) => [t.day, t.total])];
     } else if (activeTab === 'profit') {
       rows = [['Date', 'Profit'], ...data.trend.map((t) => [t.day, t.profit])];
@@ -403,17 +456,22 @@ function Reports() {
         ['TOTAL LOSS', data.total_counts, '', Number(data.lost_value).toFixed(2)],
       ];
     }
-    downloadCsv(`${activeTab}-report-${start}-to-${end}.csv`, rows);
+    downloadCsv(activeTab === 'eod' ? `end-of-day-${eodDate}.csv` : `${activeTab}-report-${start}-to-${end}.csv`, rows);
   };
 
   return (
     <div>
       <div className="flex flex-col lg:flex-row lg:justify-between lg:items-start gap-3 mb-6">
         <div>
-          <h1 className="text-2xl font-bold text-on-surface">Business Performance</h1>
-          <p className="text-on-surface-variant">{start} to {end}</p>
+          <h1 className="text-2xl font-bold text-on-surface">{activeTab === 'eod' ? 'End of Day' : 'Business Performance'}</h1>
+          <p className="text-on-surface-variant">{activeTab === 'eod' ? eodDate : `${start} to ${end}`}</p>
         </div>
         <div className="flex flex-wrap gap-2 items-center">
+          {activeTab === 'eod' ? (
+            <input type="date" value={eodDate} onChange={(e) => setEodDate(e.target.value)}
+              className="border border-outline-variant rounded-lg px-2 py-2 text-sm" />
+          ) : (
+            <>
           <div className="flex flex-wrap gap-1">
             {DATE_PRESETS.map((p) => (
               <button
@@ -434,6 +492,8 @@ function Reports() {
           <span className="text-on-surface-variant">to</span>
           <input type="date" value={end} onChange={(e) => { setEnd(e.target.value); setActivePreset(null); }}
             className="border border-outline-variant rounded-lg px-2 py-2 text-sm" />
+            </>
+          )}
           <button
             onClick={handleExportCsv}
             className="border border-outline-variant text-primary text-sm font-medium px-3 py-1.5 rounded-lg flex items-center gap-1"
@@ -467,8 +527,11 @@ function Reports() {
             <ProductReport start={start} end={end} onDatesChange={(s, e) => { setStart(s); setEnd(e); }} />
           ) : !data ? (
             <p className="text-on-surface-variant text-sm">Loading...</p>
+          ) : data.error ? (
+            <p className="text-error text-sm">{data.error}</p>
           ) : (
             <>
+              {activeTab === 'eod' && <EndOfDayReport data={data} />}
               {activeTab === 'sales' && <SalesReport data={data} />}
               {activeTab === 'profit' && <ProfitReport data={data} />}
               {activeTab === 'losses' && <ShrinkageReport data={data} />}
@@ -495,6 +558,216 @@ function BarChart({ items, valueKey, labelFormatter }) {
           />
         </div>
       ))}
+    </div>
+  );
+}
+
+/* End of Day — the owner's closing routine in one screen for a single date:
+   sales recorded, cash counted vs expected (shortage/excess), inventory
+   differences, capital set aside for restock, and the profit really earned. */
+function EndOfDayReport({ data }) {
+  const f = (n) => `₱${Number(n ?? 0).toFixed(2)}`;
+  // Defaults keep a partial/older payload from blanking the whole page.
+  const {
+    shift = {}, cash = {}, sales = {}, capital = {}, profit = {},
+    expenses = {}, profit_taken = {}, inventory = {},
+  } = data;
+
+  const diff = cash.difference;
+  const diffState = diff == null ? 'pending' : Number(diff) === 0 ? 'match' : Number(diff) > 0 ? 'over' : 'short';
+  const diffLabel = { match: 'Match', over: 'Excess', short: 'Shortage', pending: 'Not counted yet' }[diffState];
+  const diffClass = {
+    match: 'bg-secondary-container text-secondary',
+    over: 'bg-error-container text-error',
+    short: 'bg-error-container text-error',
+    pending: 'bg-surface-container-low text-on-surface-variant',
+  }[diffState];
+
+  const Row = ({ label, value, tone = '', strong = false, indent = false }) => (
+    <div className={`flex justify-between gap-3 ${strong ? 'font-bold text-on-surface text-base pt-2 border-t border-outline-variant' : 'text-on-surface-variant'} ${indent ? 'pl-3' : ''}`}>
+      <span>{label}</span><span className={tone}>{value}</span>
+    </div>
+  );
+
+  const countable = inventory.counts > 0;
+
+  return (
+    <div className="space-y-4">
+      {/* KPI row */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <StatCard label="Total Sales" value={f(sales.total)} icon={TrendingUp} />
+        <StatCard label="Net Profit (after expenses)" value={f(profit.net)} icon={Activity} />
+        <StatCard
+          label={diffState === 'pending' ? 'Cash Difference' : diffState === 'over' ? 'Cash Excess' : 'Cash Shortage'}
+          value={diff == null ? '—' : f(Math.abs(diff))}
+          icon={Receipt}
+        />
+        <StatCard label="Capital Set Aside" value={f(capital.sold_cogs)} icon={Package} />
+      </div>
+
+      {/* Cash count status banner */}
+      <div className={`rounded-xl p-4 border ${shift.counted ? 'bg-surface border-outline-variant' : 'bg-orange-50 border-orange-200'}`}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className={`font-semibold ${shift.counted ? 'text-on-surface' : 'text-orange-800'}`}>
+              {shift.counted ? 'Cash counted' : 'Cash not counted yet'}
+            </p>
+            <p className={`text-sm ${shift.counted ? 'text-on-surface-variant' : 'text-orange-700'}`}>
+              {shift.counted
+                ? `Counted ${f(cash.counted)} vs Expected ${f(cash.expected)} — closed ${shift.closed_at ? new Date(shift.closed_at).toLocaleString() : ''}`
+                : `Expected in the drawer: ${f(cash.expected)} — count it in the Cash Drawer to see the difference.`}
+            </p>
+            {shift.notes && <p className="text-xs text-on-surface-variant mt-1">Notes: {shift.notes}</p>}
+          </div>
+          <span className={`px-3 py-1.5 rounded-full text-sm font-bold whitespace-nowrap ${diffClass}`}>
+            {diffState === 'pending' ? diffLabel : `${diffLabel} ${f(Math.abs(diff))}`}
+          </span>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Cash reconciliation */}
+        <div className="bg-surface border border-outline-variant rounded-xl p-4 sm:p-6">
+          <div className="flex items-center gap-2 mb-4">
+            <div className="w-8 h-8 rounded-full bg-primary-container flex items-center justify-center"><Wallet className="text-on-primary" size={16} /></div>
+            <h2 className="font-semibold text-on-surface">Cash Reconciliation</h2>
+          </div>
+          <div className="space-y-2 text-sm">
+            <Row label="Cash sales (today)" value={`+ ${f(cash.sales)}`} tone="text-secondary" />
+            <Row label="Utang payments in cash" value={`+ ${f(cash.utang_payments)}`} tone="text-secondary" />
+            <Row label="Expected in drawer" value={f(cash.expected)} strong />
+            <Row label="Cash expenses paid from drawer" value={`- ${f(cash.expenses)}`} tone="text-error" />
+            <Row label="Actual cash counted" value={cash.counted == null ? 'Not counted yet' : f(cash.counted)} strong />
+            <Row
+              label="Difference"
+              value={diff == null
+                ? '—'
+                : Number(diff) > 0
+                  ? `+${f(diff)}`
+                  : Number(diff) < 0
+                    ? `-${f(Math.abs(diff))}`
+                    : f(0)}
+              tone={diffState === 'match' ? 'text-secondary' : diffState === 'pending' ? 'text-on-surface-variant' : 'text-error'}
+              strong
+            />
+          </div>
+          <p className="text-xs text-on-surface-variant mt-3">
+            {diffState === 'short' && 'Shortage — money missing from the drawer. Check unrecorded sales, wrong change, or expenses paid without recording.'}
+            {diffState === 'over' && 'Excess — more cash than the system expects. Usually an unrecorded sale or a payment not entered.'}
+            {diffState === 'match' && 'Actual cash matches the sales recorded in the system.'}
+            {diffState === 'pending' && 'The count is saved in the Cash Drawer once you enter the actual amount.'}
+          </p>
+        </div>
+
+        {/* Sales breakdown */}
+        <div className="bg-surface border border-outline-variant rounded-xl p-4 sm:p-6">
+          <div className="flex items-center gap-2 mb-4">
+            <div className="w-8 h-8 rounded-full bg-secondary-container flex items-center justify-center"><TrendingUp className="text-secondary" size={16} /></div>
+            <h2 className="font-semibold text-on-surface">Sales Recorded</h2>
+          </div>
+          <div className="space-y-2 text-sm">
+            <Row label="Orders" value={sales.orders} />
+            <Row label="Units sold" value={sales.units} />
+            <Row label="Cash sales" value={f(sales.cash)} tone="text-secondary" />
+            <Row label="GCash sales" value={f(sales.gcash)} tone="text-secondary" />
+            <Row label="Sold on credit (utang)" value={f(sales.credit)} tone="text-on-surface-variant" />
+            <Row label="Utang collected — cash" value={`+ ${f(sales.utang_payments_cash)}`} tone="text-secondary" />
+            <Row label="Utang collected — GCash" value={`+ ${f(sales.utang_payments_gcash)}`} tone="text-secondary" />
+            <Row label="Total sales (all)" value={f(sales.total)} strong />
+          </div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Capital */}
+        <div className="bg-surface border border-outline-variant rounded-xl p-4 sm:p-6">
+          <div className="flex items-center gap-2 mb-1">
+            <div className="w-8 h-8 rounded-full bg-primary-container flex items-center justify-center"><Package className="text-on-primary" size={16} /></div>
+            <h2 className="font-semibold text-on-surface">Capital &amp; Restocking</h2>
+          </div>
+          <p className="text-xs text-on-surface-variant mb-4">
+            Set aside the capital of everything you sold — that is the money to buy stock again for tomorrow.
+          </p>
+          <div className="space-y-2 text-sm">
+            <Row label="Capital of items sold (set aside)" value={f(capital.sold_cogs)} tone="text-error" />
+            <Row label="Restock purchases today" value={f(capital.restock_purchases)} tone="text-error" />
+            <Row label="Operating expenses" value={f(profit.operating_expenses)} tone="text-error" />
+            <Row label="Total money out" value={f(capital.total_out)} strong />
+          </div>
+        </div>
+
+        {/* Profit */}
+        <div className="bg-surface border border-outline-variant rounded-xl p-4 sm:p-6">
+          <div className="flex items-center gap-2 mb-4">
+            <div className="w-8 h-8 rounded-full bg-secondary-container flex items-center justify-center"><Activity className="text-secondary" size={16} /></div>
+            <h2 className="font-semibold text-on-surface">Profit Earned</h2>
+          </div>
+          <div className="space-y-2 text-sm">
+            <Row label="Gross profit (sales - cost)" value={f(profit.gross)} tone="text-secondary" />
+            <Row label="Operating expenses" value={`- ${f(profit.operating_expenses)}`} tone="text-error" />
+            <Row label="Net profit" value={f(profit.net)} strong />
+            <Row label="Profit taken home" value={`- ${f(profit_taken.total)}`} tone="text-error" />
+            <Row label="Available to take" value={f(profit.available)} tone="text-primary" strong />
+          </div>
+          <p className="text-xs text-on-surface-variant mt-3">
+            Margin: {Number(profit.margin_pct || 0).toFixed(1)}% of sales.
+            {expenses.restock > 0 && <> Restock purchases ({f(expenses.restock)}) are not expenses — that cost comes back as capital in stock.</>}
+          </p>
+        </div>
+      </div>
+
+      {/* Inventory differences */}
+      <div className="bg-surface border border-outline-variant rounded-xl overflow-hidden">
+        <div className="p-4 border-b border-outline-variant flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-full bg-error-container flex items-center justify-center"><AlertTriangle className="text-error" size={16} /></div>
+            <div>
+              <h2 className="font-semibold text-on-surface">Inventory Differences</h2>
+              <p className="text-xs text-on-surface-variant">System qty vs your physical count, e.g. system 15 vs counted 10.</p>
+            </div>
+          </div>
+          <div className="flex gap-4 text-sm">
+            <span className="text-error">Shortage: {inventory.shortage_units} pcs · {f(inventory.shortage_value)}</span>
+            <span className="text-secondary">Overage: {inventory.overage_units} pcs · {f(inventory.overage_value)}</span>
+          </div>
+        </div>
+        {countable ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm min-w-[640px]">
+              <thead className="bg-surface-container-low text-on-surface-variant">
+                <tr>
+                  <th className="px-4 py-3">Time</th>
+                  <th className="px-4 py-3">Product</th>
+                  <th className="px-4 py-3 text-right">System</th>
+                  <th className="px-4 py-3 text-right">Counted</th>
+                  <th className="px-4 py-3 text-right">Difference</th>
+                  <th className="px-4 py-3">Reason</th>
+                  <th className="px-4 py-3 text-right">Value</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(inventory.items || []).map((it) => (
+                  <tr key={it.id} className="border-t border-outline-variant">
+                    <td className="px-4 py-3 text-on-surface-variant whitespace-nowrap">{new Date(it.created_at).toLocaleString()}</td>
+                    <td className="px-4 py-3 text-on-surface">{it.product_name}</td>
+                    <td className="px-4 py-3 text-right text-on-surface-variant">{Number(it.system_qty)}</td>
+                    <td className="px-4 py-3 text-right text-on-surface">{Number(it.counted_qty)}</td>
+                    <td className={`px-4 py-3 text-right font-medium ${Number(it.difference) < 0 ? 'text-error' : 'text-secondary'}`}>
+                      {Number(it.difference) > 0 ? '+' : ''}{Number(it.difference)}
+                    </td>
+                    <td className="px-4 py-3 text-on-surface-variant">{LOSS_REASONS[it.reason] || it.reason}</td>
+                    <td className={`px-4 py-3 text-right font-medium ${Number(it.cost_impact) < 0 ? 'text-error' : 'text-secondary'}`}>
+                      {Number(it.cost_impact) > 0 ? '+' : ''}{f(it.cost_impact)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="px-4 py-6 text-sm text-on-surface-variant">No stock counts recorded for this day — physical count matches the system.</p>
+        )}
+      </div>
     </div>
   );
 }

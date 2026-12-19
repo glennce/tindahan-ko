@@ -2030,6 +2030,194 @@ app.get('/api/reports/profit', requireAuth, requireRole('owner'), async (req, re
   }
 });
 
+// End of Day: everything the owner checks before closing the store, for ONE
+// date — sales recorded vs cash actually counted (shortage/excess), inventory
+// differences, capital set aside for restocking, and the profit really earned.
+app.get('/api/reports/end-of-day', requireAuth, requireRole('owner'), endOfDayHandler);
+// The Reports tab key is `eod`, so the loader requests /reports/eod — keep
+// both paths working.
+app.get('/api/reports/eod', requireAuth, requireRole('owner'), endOfDayHandler);
+
+async function endOfDayHandler(req, res) {
+  const dateStr = req.query.date || req.query.start;
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    return res.status(400).json({ error: 'date (YYYY-MM-DD) is required' });
+  }
+  const { start, end } = manilaDayBounds(dateStr);
+
+  try {
+    const [salesRes, itemsRes, utangPayRes, expRes, wdRes, shiftRes, adjRes, adjTotRes] = await Promise.all([
+      // Sales by money type. Split sales count toward both wallets
+      // (amount_tendered = cash part, gcash_amount = GCash part).
+      pool.query(
+        `SELECT COUNT(*) AS orders,
+                COALESCE(SUM(total_amount), 0) AS total,
+                COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total_amount
+                                  WHEN payment_method = 'split' THEN COALESCE(amount_tendered, 0)
+                                  ELSE 0 END), 0) AS cash,
+                COALESCE(SUM(CASE WHEN payment_method = 'gcash' THEN total_amount
+                                  WHEN payment_method = 'split' THEN COALESCE(gcash_amount, 0)
+                                  ELSE 0 END), 0) AS gcash,
+                COALESCE(SUM(CASE WHEN payment_method = 'utang' THEN total_amount ELSE 0 END), 0) AS credit
+         FROM sales WHERE status = 'completed' AND created_at >= $1 AND created_at < $2`,
+        [start, end]
+      ),
+      // Capital tied up in what was sold (cost of goods sold) and the profit
+      // those sales generated — this is the amount to set aside for restock.
+      pool.query(
+        `SELECT COUNT(*) AS lines,
+                COALESCE(SUM(si.quantity), 0) AS units,
+                COALESCE(SUM(COALESCE(si.cost_price, p.cost_price) * si.quantity), 0) AS capital,
+                COALESCE(SUM((si.unit_price - COALESCE(si.cost_price, p.cost_price)) * si.quantity), 0) AS gross_profit
+         FROM sale_items si
+         JOIN sales s ON s.id = si.sale_id AND s.status = 'completed'
+         LEFT JOIN products p ON p.id = si.product_id
+         WHERE s.created_at >= $1 AND s.created_at < $2`,
+        [start, end]
+      ),
+      pool.query(
+        `SELECT COUNT(*) AS count,
+                COALESCE(SUM(amount) FILTER (WHERE payment_method = 'cash'), 0) AS cash,
+                COALESCE(SUM(amount) FILTER (WHERE payment_method = 'gcash'), 0) AS gcash
+         FROM utang_transactions
+         WHERE type = 'payment' AND created_at >= $1 AND created_at < $2`,
+        [start, end]
+      ),
+      pool.query(
+        `SELECT COALESCE(SUM(amount), 0) AS total,
+                COALESCE(SUM(amount) FILTER (WHERE category ILIKE 'restock'), 0) AS restock,
+                COALESCE(SUM(amount) FILTER (WHERE NOT (category ILIKE 'restock')), 0) AS operating,
+                COALESCE(SUM(amount) FILTER (WHERE payment_method = 'gcash'), 0) AS gcash,
+                COALESCE(SUM(amount) FILTER (WHERE payment_method IS NULL OR payment_method <> 'gcash'), 0) AS cash
+         FROM expenses WHERE created_at >= $1 AND created_at < $2`,
+        [start, end]
+      ),
+      pool.query(
+        `SELECT COALESCE(SUM(amount), 0) AS total,
+                COALESCE(SUM(amount) FILTER (WHERE source_wallet = 'gcash'), 0) AS gcash
+         FROM profit_withdrawals WHERE created_at >= $1 AND created_at < $2`,
+        [start, end]
+      ),
+      pool.query(`SELECT * FROM cash_shifts WHERE shift_date = $1`, [dateStr]),
+      pool.query(
+        `SELECT id, product_id, product_name, system_qty, counted_qty, difference, reason, notes, cost_impact, created_at
+         FROM stock_adjustments
+         WHERE created_at >= $1 AND created_at < $2
+         ORDER BY created_at DESC LIMIT 100`,
+        [start, end]
+      ),
+      pool.query(
+        `SELECT COUNT(*) AS counts,
+                COALESCE(SUM(difference) FILTER (WHERE difference < 0), 0) AS shortage_units,
+                COALESCE(SUM(cost_impact) FILTER (WHERE difference < 0), 0) AS shortage_value,
+                COALESCE(SUM(difference) FILTER (WHERE difference > 0), 0) AS overage_units,
+                COALESCE(SUM(cost_impact) FILTER (WHERE difference > 0), 0) AS overage_value
+         FROM stock_adjustments WHERE created_at >= $1 AND created_at < $2`,
+        [start, end]
+      ),
+    ]);
+
+    const sales = salesRes.rows[0];
+    const items = itemsRes.rows[0];
+    const utangPay = utangPayRes.rows[0];
+    const exp = expRes.rows[0];
+    const wd = wdRes.rows[0];
+    const adjTot = adjTotRes.rows[0];
+
+    // Cash reconciliation: expected = cash in for the day, counted = what the
+    // owner physically counted. Stored shift values win when the day is closed
+    // (that is the official count); otherwise recompute so an open day shows a
+    // live expected figure.
+    const shiftRow = shiftRes.rows[0];
+    const counted = shiftRow?.status === 'closed' && shiftRow.closing_cash != null;
+    let expectedCash;
+    let cashExpenses;
+    if (shiftRow && counted) {
+      expectedCash = Number(shiftRow.expected_cash ?? 0);
+      cashExpenses = Number(shiftRow.cash_expenses ?? 0);
+    } else {
+      const live = await computeExpectedCash(0, start, end);
+      expectedCash = Number(shiftRow?.expected_cash ?? live.expected_cash);
+      cashExpenses = Number(shiftRow?.cash_expenses ?? live.cash_expenses);
+    }
+    const countedCash = counted ? Number(shiftRow.closing_cash) : null;
+    const cashDifference = countedCash === null ? null : countedCash - expectedCash;
+
+    const grossProfit = Number(items.gross_profit);
+    const operatingExpenses = Number(exp.operating);
+    const restockPurchases = Number(exp.restock);
+    const takenHome = Number(wd.total);
+
+    res.json({
+      date: dateStr,
+      shift: {
+        id: shiftRow?.id ?? null,
+        status: shiftRow?.status ?? 'none',
+        counted,
+        expected_cash: expectedCash,
+        closing_cash: countedCash,
+        difference: cashDifference,
+        notes: shiftRow?.notes ?? null,
+        closed_at: shiftRow?.closed_at ?? null,
+      },
+      cash: {
+        sales: Number(sales.cash),
+        utang_payments: Number(utangPay.cash),
+        // Same figure the difference is measured against, so the card always
+        // adds up: counted - expected = difference.
+        expected: expectedCash,
+        expenses: cashExpenses,
+        counted: countedCash,
+        difference: cashDifference,
+      },
+      sales: {
+        orders: Number(sales.orders),
+        units: Number(items.units),
+        total: Number(sales.total),
+        cash: Number(sales.cash),
+        gcash: Number(sales.gcash),
+        credit: Number(sales.credit),
+        utang_payments_cash: Number(utangPay.cash),
+        utang_payments_gcash: Number(utangPay.gcash),
+        utang_payment_count: Number(utangPay.count),
+      },
+      capital: {
+        // Set aside: what the items sold cost + money spent on new stock today
+        sold_cogs: Number(items.capital),
+        restock_purchases: restockPurchases,
+        total_out: Number(items.capital) + restockPurchases + operatingExpenses,
+      },
+      profit: {
+        gross: grossProfit,
+        operating_expenses: operatingExpenses,
+        net: grossProfit - operatingExpenses,
+        taken: takenHome,
+        available: grossProfit - operatingExpenses - takenHome,
+        margin_pct: Number(sales.total) > 0 ? ((grossProfit - operatingExpenses) / Number(sales.total)) * 100 : 0,
+      },
+      expenses: {
+        total: Number(exp.total),
+        restock: restockPurchases,
+        operating: operatingExpenses,
+        cash: Number(exp.cash),
+        gcash: Number(exp.gcash),
+      },
+      profit_taken: { total: takenHome, cash: takenHome - Number(wd.gcash), gcash: Number(wd.gcash) },
+      inventory: {
+        counts: Number(adjTot.counts),
+        shortage_units: -Number(adjTot.shortage_units),
+        shortage_value: -Number(adjTot.shortage_value),
+        overage_units: Number(adjTot.overage_units),
+        overage_value: Number(adjTot.overage_value),
+        items: adjRes.rows,
+      },
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to load end of day summary' });
+  }
+}
+
 app.get('/api/reports/inventory', requireAuth, requireRole('owner'), async (req, res) => {
   const { start, end } = req.query;
   if (!start || !end) return res.status(400).json({ error: 'start and end are required' });
