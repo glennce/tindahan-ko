@@ -118,7 +118,7 @@ async function exportForecastPdf(items, meta, start, end, category) {
 
     autoTable(doc, {
       startY: y,
-      head: [['Buy', 'Product', 'Stock', `Sold (${start} to ${end})`, 'Avg/Wk', 'Forecast', 'To Buy']],
+      head: [['Buy', 'Product', 'Stock', `Sold (${start} to ${end})`, 'Avg/Wk', 'Forecast', 'To Buy', 'Cost']],
       body: list.map((p) => [
         // Empty string = row to buy (gets a drawn checkbox); null = nothing to buy
         p.buy_label && p.buy_label !== '—' ? '' : null,
@@ -128,6 +128,7 @@ async function exportForecastPdf(items, meta, start, end, category) {
         p.weekly_avg ?? '—',
         p.forecast_qty ?? '—',
         p.buy_label ?? '—',
+        p.buy_label && p.buy_label !== '—' && typeof p.est_cost === 'number' ? `₱${p.est_cost.toFixed(2)}` : '—',
       ]),
       columnStyles: { 0: { cellWidth: 12 } },
       styles: { fontSize: 9, cellPadding: 2 },
@@ -155,6 +156,30 @@ async function exportForecastPdf(items, meta, start, end, category) {
     y = doc.lastAutoTable.finalY + 10;
   });
 
+  // How much the whole list costs to buy.
+  const toBuyRows = itemsToExport.filter((p) => p.buy_label && p.buy_label !== '—');
+  const totalCost = itemsToExport.reduce(
+    (sum, p) => sum + (typeof p.est_cost === 'number' ? p.est_cost : 0),
+    0
+  );
+  const noCost = toBuyRows.filter((p) => typeof p.est_cost !== 'number').length;
+  if (y > doc.internal.pageSize.getHeight() - 30) {
+    doc.addPage();
+    y = 16;
+  }
+  doc.setFontSize(11);
+  doc.setFont(undefined, 'bold');
+  doc.text(`Estimated spend for next 7 days: ₱${totalCost.toFixed(2)}`, 14, y + 4);
+  doc.setFont(undefined, 'normal');
+  doc.setFontSize(9);
+  doc.setTextColor(100);
+  doc.text(
+    `${toBuyRows.length} product(s) to buy${noCost > 0 ? ` · ${noCost} without a recorded cost` : ''}`,
+    14,
+    y + 10
+  );
+  doc.setTextColor(0);
+
   const pages = doc.getNumberOfPages();
   for (let i = 1; i <= pages; i++) {
     doc.setPage(i);
@@ -168,9 +193,11 @@ async function exportForecastPdf(items, meta, start, end, category) {
 
 /* Export an editable Purchase Sheet (.xlsx) — the list you take to the
    supplier. Same items/grouping as the forecast PDF, but only rows with a
-   To Buy suggestion, and the last 3 columns (Qty / Loose pcs / Price) left
-   blank to fill on-site. Inventory → Stock In → Import reads this file back
-   and turns it into a bulk stock-in. Returns rows written (0 = nothing to buy). */
+   To Buy suggestion. Est. Cost (₱ of the suggested order) is prefilled and a
+   TOTAL row sums it, while the last 3 columns (Qty / Loose pcs / Price) are
+   left blank to fill on-site. Inventory → Stock In → Import reads this file
+   back and turns it into a bulk stock-in. Returns rows written (0 = nothing
+   to buy). */
 async function exportPurchaseSheetXlsx(items, category) {
   const XLSX = await import('xlsx');
   const selectedCats = Array.isArray(category)
@@ -193,16 +220,32 @@ async function exportPurchaseSheetXlsx(items, category) {
     if (!groups[cat]) groups[cat] = [];
     groups[cat].push(p);
   });
-  const header = ['ID', 'Category', 'Product', 'Stock', 'To Buy (next 7d)', 'Qty to buy', 'Loose pcs', 'Price/pack ₱'];
+  const header = ['ID', 'Category', 'Product', 'Stock', 'To Buy (next 7d)', 'Est. Cost ₱', 'Qty to buy', 'Loose pcs', 'Price/pack ₱'];
   const rows = [header];
   Object.keys(groups).sort((a, b) => a.localeCompare(b)).forEach((cat) => {
     groups[cat]
       .sort((a, b) => Number(b.qty_sold || 0) - Number(a.qty_sold || 0) || String(a.name).localeCompare(String(b.name)))
       .forEach((p) => {
-        // Last 3 columns stay blank — filled at the supplier, read on import.
-        rows.push([Number(p.id), cat, p.name, Number(p.stock_quantity ?? 0), p.buy_label ?? '', '', '', '']);
+        // Est. Cost is prefilled from the product's cost/piece; the last 3
+        // columns stay blank — filled at the supplier, read on import.
+        rows.push([
+          Number(p.id),
+          cat,
+          p.name,
+          Number(p.stock_quantity ?? 0),
+          p.buy_label ?? '',
+          typeof p.est_cost === 'number' ? Math.round(p.est_cost * 100) / 100 : '',
+          '',
+          '',
+          '',
+        ]);
       });
   });
+  const totalCost = toBuy.reduce(
+    (sum, p) => sum + (typeof p.est_cost === 'number' ? p.est_cost : 0),
+    0
+  );
+  rows.push(['', '', 'TOTAL (next 7d)', '', '', Math.round(totalCost * 100) / 100, '', '', '']);
 
   const ws = XLSX.utils.aoa_to_sheet(rows);
   ws['!cols'] = [
@@ -211,6 +254,7 @@ async function exportPurchaseSheetXlsx(items, category) {
     { wch: 30 },
     { wch: 8 },
     { wch: 18 },
+    { wch: 12 },
     { wch: 11 },
     { wch: 11 },
     { wch: 15 },
@@ -1089,6 +1133,28 @@ function ProductReport({ start, end, onDatesChange }) {
     };
   };
 
+  // ₱ cost of a row's To Buy suggestion = whole-pack pcs × cost per piece.
+  // /reports/forecast already returns est_cost; the fallback keeps the total
+  // right against an older server by deriving it from the product's cost_price.
+  // null = the product has no recorded cost yet (excluded from the total).
+  const getEstCost = (p) => {
+    if (typeof p.est_cost === 'number') return p.est_cost;
+    const pcs = Number(p.suggested_total_pcs ?? 0);
+    if (pcs <= 0) return 0;
+    const cost = Number(stockMap[Number(p.id)]?.cost_price ?? p.cost_price ?? 0);
+    return cost > 0 ? Math.round(pcs * cost * 100) / 100 : null;
+  };
+  // Same rows with est_cost resolved on every item — what the exports read.
+  const withCost = (list) => (list || []).map((p) => ({ ...p, est_cost: getEstCost(p) }));
+  // ₱ total of a list's To Buy suggestions (rows without a recorded cost
+  // count as 0 — see noCostCount for how many are missing).
+  const sumEstCost = (list) =>
+    (list || []).reduce((sum, p) => {
+      const c = getEstCost(p);
+      return sum + (typeof c === 'number' ? c : 0);
+    }, 0);
+  const noCostCount = (list) => (list || []).filter((p) => getEstCost(p) == null).length;
+
   const handleGranularityChange = (newGran) => {
     setGranularity(newGran);
     // Auto-adjust top date range to match granularity — day=today, week=current week, month=current month
@@ -1156,12 +1222,26 @@ function ProductReport({ start, end, onDatesChange }) {
   const handleExportProducts = (productsToExport) => {
     if (!productsToExport || productsToExport.length === 0) return;
     const rows = [
-      ['Product', 'Category', 'Qty Sold', 'Revenue', 'Available', `Avg/Wk (${forecastMeta?.weeks ?? forecastWeeks}w)`, 'Forecast Need', 'To Buy (next 7d)'],
+      ['Product', 'Category', 'Qty Sold', 'Revenue', 'Available', `Avg/Wk (${forecastMeta?.weeks ?? forecastWeeks}w)`, 'Forecast Need', 'To Buy (next 7d)', 'Est. Cost (next 7d)'],
       ...productsToExport.map((p) => {
         const f = forecastMap[Number(p.id)];
-        return [p.name, p.category || '', p.qty_sold, Number(p.revenue).toFixed(2), getAvailable(p), f?.weekly_avg ?? '', f?.forecast_qty ?? '', f?.buy_label ?? ''];
+        const cost = getEstCost(p);
+        const costCell = p.buy_label && p.buy_label !== '—' && typeof cost === 'number' ? cost.toFixed(2) : '';
+        return [p.name, p.category || '', p.qty_sold, Number(p.revenue).toFixed(2), getAvailable(p), f?.weekly_avg ?? '', f?.forecast_qty ?? '', f?.buy_label ?? '', costCell];
       }),
     ];
+    const buyRows = productsToExport.filter((p) => p.buy_label && p.buy_label !== '—');
+    rows.push([
+      'TOTAL (next 7d)',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      `${buyRows.length} item(s)`,
+      sumEstCost(productsToExport).toFixed(2),
+    ]);
     downloadCsv(`products-${categorySlug}-${start}-to-${end}.csv`, rows);
   };
   const getForecast = (p) => forecastMap[Number(p.id)];
@@ -1347,18 +1427,31 @@ function ProductReport({ start, end, onDatesChange }) {
                     ? filtered.filter((p) => selectedCategories.includes(p.category))
                     : filtered;
                   try {
-                    const count = await exportPurchaseSheetXlsx(onlySelected, selectedCategories);
+                    const count = await exportPurchaseSheetXlsx(withCost(onlySelected), selectedCategories);
                     if (count === 0) showToast('Nothing to buy — no To Buy suggestions in this range', 'error');
                   } catch (err) {
                     showToast(err.message || 'Purchase Sheet export failed', 'error');
                   }
                 };
                 if (filtered.length === 0) return <p className="text-on-surface-variant text-sm">No products found.</p>;
+                const buyRows = filtered.filter((p) => p.buy_label && p.buy_label !== '—');
+                const totalEst = sumEstCost(filtered);
+                const unknownCost = noCostCount(filtered);
                 return (
                   <>
                     {!showAll && filtered.length > 10 && <p className="text-xs text-on-surface-variant mb-2">Showing top 10 of {filtered.length} — click Show All to see all</p>}
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3 bg-surface-container-low border border-outline-variant rounded-lg px-3 py-2">
+                      <span className="text-sm text-on-surface">
+                        Est. spend for next 7 days:{' '}
+                        <span className="font-semibold text-primary">₱{totalEst.toFixed(2)}</span>
+                      </span>
+                      <span className="text-xs text-on-surface-variant">
+                        {buyRows.length} product{buyRows.length === 1 ? '' : 's'} to buy
+                        {unknownCost > 0 && ` · ${unknownCost} without a recorded cost`}
+                      </span>
+                    </div>
                     <div className="overflow-x-auto">
-                      <table className="w-full text-left text-sm min-w-[720px]">
+                      <table className="w-full text-left text-sm min-w-[820px]">
                         <thead className="bg-surface-container-low text-on-surface-variant">
                           <tr>
                             <th className="px-4 py-2">Product</th>
@@ -1366,22 +1459,34 @@ function ProductReport({ start, end, onDatesChange }) {
                             <th className="px-4 py-2">Revenue</th>
                             <th className="px-4 py-2">Available</th>
                             <th className="px-4 py-2">To Buy (next 7d)</th>
+                            <th className="px-4 py-2">Est. Cost</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {display.map((p) => (
-                            <tr key={p.id} className="border-t border-outline-variant">
-                              <td className="px-4 py-2 text-on-surface">
-                                {p.name} <span className="text-on-surface-variant text-xs">{p.category || ''}</span>
-                              </td>
-                              <td className="px-4 py-2 font-medium text-on-surface">{p.qty_sold} sold</td>
-                              <td className="px-4 py-2 text-on-surface-variant">₱{Number(p.revenue).toFixed(2)}</td>
-                              <td className="px-4 py-2 text-on-surface-variant">{formatStock(getFullProduct(p))}</td>
-                              <td className="px-4 py-2 font-medium text-on-surface" title={getForecast(p) ? `Avg ${getForecast(p).weekly_avg}/wk over ${forecastMeta?.weeks ?? forecastWeeks}w, forecast ${getForecast(p).forecast_qty} pcs, stock ${getAvailable(p)} → need ${getForecast(p).suggested_qty ?? '?'} pcs · pack = ${getForecast(p).units_per_pack ?? getForecast(p).pack_size ?? '?'} pcs (whole packs, rounded up)` : 'No forecast yet'}>
-                                {getForecast(p)?.buy_label ?? '—'}
-                              </td>
-                            </tr>
-                          ))}
+                          {display.map((p) => {
+                            const cost = getEstCost(p);
+                            const fc = getForecast(p);
+                            const showCost = p.buy_label && p.buy_label !== '—' && typeof cost === 'number';
+                            const perPiece = showCost
+                              ? (Number(fc?.cost_price) > 0 ? Number(fc.cost_price) : cost / (Number(fc?.suggested_total_pcs) || 1))
+                              : null;
+                            return (
+                              <tr key={p.id} className="border-t border-outline-variant">
+                                <td className="px-4 py-2 text-on-surface">
+                                  {p.name} <span className="text-on-surface-variant text-xs">{p.category || ''}</span>
+                                </td>
+                                <td className="px-4 py-2 font-medium text-on-surface">{p.qty_sold} sold</td>
+                                <td className="px-4 py-2 text-on-surface-variant">₱{Number(p.revenue).toFixed(2)}</td>
+                                <td className="px-4 py-2 text-on-surface-variant">{formatStock(getFullProduct(p))}</td>
+                                <td className="px-4 py-2 font-medium text-on-surface" title={fc ? `Avg ${fc.weekly_avg}/wk over ${forecastMeta?.weeks ?? forecastWeeks}w, forecast ${fc.forecast_qty} pcs, stock ${getAvailable(p)} → need ${fc.suggested_qty ?? '?'} pcs · pack = ${fc.units_per_pack ?? fc.pack_size ?? '?'} pcs (whole packs, rounded up)` : 'No forecast yet'}>
+                                  {fc?.buy_label ?? '—'}
+                                </td>
+                                <td className="px-4 py-2 font-medium text-on-surface" title={showCost && perPiece ? `${fc?.suggested_total_pcs ?? '?'} pcs × ₱${perPiece.toFixed(2)}/pc` : 'No cost recorded for this product yet'}>
+                                  {showCost ? `₱${cost.toFixed(2)}` : '—'}
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -1397,7 +1502,7 @@ function ProductReport({ start, end, onDatesChange }) {
                           const onlySelected = selectedCategories.length > 0
                             ? filtered.filter((p) => selectedCategories.includes(p.category))
                             : filtered;
-                          exportForecastPdf(onlySelected, forecastMeta, start, end, selectedCategories);
+                          exportForecastPdf(withCost(onlySelected), forecastMeta, start, end, selectedCategories);
                         }}
                         className="text-primary text-sm font-medium flex items-center gap-1"
                         title={selectedCategories.length > 0 ? `PDF will include only: ${selectedCategories.join(', ')}` : 'PDF will include all categories'}

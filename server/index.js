@@ -2553,6 +2553,8 @@ app.get('/api/reports/product-sales', requireAuth, requireRole('owner'), async (
 // forecast  = weekly_avg * (1 + buffer)
 // needed    = max(ceil(forecast - stock), ceil(threshold - stock), 0)
 // packs     = ceil(needed / units_per_pack) when pack size is known.
+// est_cost  = suggested_total_pcs * cost_price (null when cost is unknown);
+//             total_est_cost sums est_cost over every row that needs a buy.
 app.get('/api/reports/forecast', requireAuth, requireRole('owner'), async (req, res) => {
   let weeks = parseInt(req.query.weeks, 10);
   if (!Number.isFinite(weeks)) weeks = 4;
@@ -2579,7 +2581,7 @@ app.get('/api/reports/forecast', requireAuth, requireRole('owner'), async (req, 
     }
     const rows = await pool.query(
       `SELECT p.id, p.name, p.category, p.stock_quantity,
-              p.low_stock_threshold, p.units_per_pack, p.unit_label,
+              p.low_stock_threshold, p.units_per_pack, p.unit_label, p.cost_price,
               COALESCE(SUM(CASE WHEN s.created_at >= $1 AND s.created_at < $2 THEN si.quantity ELSE 0 END), 0) AS total_sold
        FROM products p
        LEFT JOIN sale_items si ON si.product_id = p.id
@@ -2587,7 +2589,7 @@ app.get('/api/reports/forecast', requireAuth, requireRole('owner'), async (req, 
        WHERE 1=1 ${categoryFilter}
          AND NOT EXISTS (SELECT 1 FROM product_components pc WHERE pc.product_id = p.id)
        GROUP BY p.id, p.name, p.category, p.stock_quantity,
-                p.low_stock_threshold, p.units_per_pack, p.unit_label
+                p.low_stock_threshold, p.units_per_pack, p.unit_label, p.cost_price
        ORDER BY total_sold DESC`,
       params
     );
@@ -2608,6 +2610,13 @@ app.get('/api/reports/forecast', requireAuth, requireRole('owner'), async (req, 
       // so always round UP. Label shows what you actually order
       // (e.g. need 15 pcs, pack = 10 → "2 packs (20 pcs)").
       const totalPcs = perPack > 0 ? packs * perPack : needed;
+      // What this row costs to actually buy: whole-pack pcs × cost per piece.
+      // cost_price is 0 (the column default) until the owner records a restock,
+      // so 0 / missing counts as "no cost known" instead of "free".
+      const costPrice = r.cost_price == null || Number(r.cost_price) <= 0 ? null : Number(r.cost_price);
+      const estCost = needed <= 0 || costPrice == null
+        ? null
+        : Math.round(totalPcs * costPrice * 100) / 100;
       const buyLabel =
         needed <= 0
           ? '—'
@@ -2629,10 +2638,28 @@ app.get('/api/reports/forecast', requireAuth, requireRole('owner'), async (req, 
         suggested_packs: perPack > 0 ? packs : null,
         suggested_total_pcs: perPack > 0 ? packs * perPack : needed,
         pack_size: perPack || null,
+        cost_price: costPrice,
+        est_cost: estCost,
         buy_label: buyLabel,
       };
     });
-    res.json({ weeks, buffer_pct: bufferPct, start, end, items });
+    // How much the whole To Buy list costs: ₱ of every row that needs a buy.
+    // Rows without a recorded cost are left out of the total and counted so the
+    // UI can say the number is incomplete.
+    const buyItems = items.filter((it) => it.suggested_qty > 0);
+    const totalEstCost = Math.round(
+      items.reduce((sum, it) => sum + (it.est_cost || 0), 0) * 100
+    ) / 100;
+    res.json({
+      weeks,
+      buffer_pct: bufferPct,
+      start,
+      end,
+      items,
+      buy_count: buyItems.length,
+      no_cost_count: buyItems.filter((it) => it.est_cost == null).length,
+      total_est_cost: totalEstCost,
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Failed to load forecast' });
