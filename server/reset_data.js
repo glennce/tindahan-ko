@@ -1,10 +1,13 @@
-// Reset store data — keeps `products`, `product_components` and `users`,
-// wipes everything else (sales, utang, expenses, drawer, counts, customers).
+// Reset store data — keeps `users`, and keeps `products` / `product_components`
+// (unless you ask for their stock to be zeroed), wipes everything else
+// (sales, utang, expenses, drawer, counts, customers).
 //
-//   node reset_data.js          -> backup only, changes nothing
-//   node reset_data.js --yes    -> backup, then delete
+//   node reset_data.js                    -> backup + plan only, changes nothing
+//   node reset_data.js --yes              -> backup, then delete
+//   node reset_data.js --zero-stock       -> also plan zeroing product stock
+//   node reset_data.js --yes --zero-stock -> delete data AND set every product's stock to 0
 //
-// The backup is a plain SQL file of INSERTs, so any wiped row can be restored.
+// The backups are plain SQL files of INSERTs, so any wiped row can be restored.
 require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
@@ -53,7 +56,7 @@ const sqlLiteral = (v) => {
   return `'${s.replace(/'/g, "''")}'`;
 };
 
-async function backup(tables) {
+async function backup(tables, label = 'data') {
   const lines = [
     '-- Backup taken ' + new Date().toISOString(),
     '-- Restore with:  psql <dbname> -f this-file.sql',
@@ -88,13 +91,16 @@ async function backup(tables) {
     }
   }
   lines.push('\nCOMMIT;');
-  const file = path.join(__dirname, `backup-data-${new Date().toISOString().slice(0, 10)}.sql`);
+  // Timestamped so a later run can never clobber an earlier backup.
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const file = path.join(__dirname, `backup-${label}-${stamp}.sql`);
   fs.writeFileSync(file, lines.join('\n'), 'utf8');
   return { file, rowsTotal };
 }
 
 (async () => {
   const apply = process.argv.includes('--yes');
+  const zeroStock = process.argv.includes('--zero-stock');
   const { file, rowsTotal } = await backup(RESTORE_ORDER);
   const counts = {};
   for (const t of [...TABLES, ...KEEP]) {
@@ -105,6 +111,16 @@ async function backup(tables) {
   for (const t of TABLES) console.log(`  ${t.padEnd(22)} ${counts[t]} rows -> will be wiped`);
   for (const t of KEEP) console.log(`  ${t.padEnd(22)} ${counts[t]} rows -> KEPT`);
 
+  if (zeroStock) {
+    const prods = await pool.query(`SELECT id, name, stock_quantity FROM products ORDER BY id`);
+    const pb = await backup(['products'], 'products');
+    console.log('\nProduct stock to zero (catalog kept — names, cost and price stay):');
+    for (const p of prods.rows) {
+      console.log(`  ${String(p.name).padEnd(26)} ${p.stock_quantity} -> 0`);
+    }
+    console.log('Products backup written:', pb.file, `(${pb.rowsTotal} rows)`);
+  }
+
   if (!apply) {
     console.log('\nDry run only — nothing deleted. Re-run with --yes to reset.');
     await pool.end();
@@ -112,7 +128,13 @@ async function backup(tables) {
   }
 
   await pool.query(`TRUNCATE TABLE ${TABLES.map((t) => `"${t}"`).join(', ')} RESTART IDENTITY`);
-  console.log('\nReset complete.');
+  console.log('\nData reset complete.');
+
+  if (zeroStock) {
+    const r = await pool.query(`UPDATE products SET stock_quantity = 0`);
+    console.log(`Product stock zeroed: ${r.rowCount} products (cost/price untouched)`);
+  }
+
   for (const t of [...TABLES, ...KEEP]) {
     const r = await pool.query(`SELECT COUNT(*) AS n FROM "${t}"`);
     console.log(`  ${t.padEnd(22)} ${r.rows[0].n} rows`);
