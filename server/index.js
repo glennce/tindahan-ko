@@ -827,6 +827,56 @@ app.delete('/api/products/:id', requireAuth, requireRole('owner'), async (req, r
   }
 });
 
+// Zero every product's stock in one call — for reopening the store on a clean
+// slate. The catalog itself (name, cost, price) is untouched; only quantities
+// go to 0. Owner-only and requires an explicit `confirm: true` because it
+// overwrites real stock levels.
+//
+//   POST /api/products/zero-stock   { "confirm": true, "record_history": false }
+//
+// `record_history: true` also writes a stock_adjustments row per product so the
+// change shows up in the audit trail (leave it off for a fresh-start reset,
+// otherwise it reads as shrinkage in reports).
+app.post('/api/products/zero-stock', requireAuth, requireRole('owner'), async (req, res) => {
+  if (req.body?.confirm !== true) {
+    return res.status(400).json({ error: 'Send { "confirm": true } to zero all stock' });
+  }
+  const recordHistory = req.body?.record_history === true;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const prod = await client.query('SELECT * FROM products ORDER BY id FOR UPDATE');
+    const changed = [];
+    for (const p of prod.rows) {
+      const systemQty = Number(p.stock_quantity);
+      if (systemQty === 0) continue;
+      const costImpact = -systemQty * Number(p.cost_price || 0);
+      await client.query('UPDATE products SET stock_quantity = 0 WHERE id = $1', [p.id]);
+      if (recordHistory) {
+        await client.query(
+          `INSERT INTO stock_adjustments (product_id, product_name, system_qty, counted_qty, difference, reason, notes, cost_impact, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          [p.id, p.name, systemQty, 0, -systemQty, 'other', 'Store reset — stock zeroed', costImpact, req.user.id]
+        );
+      }
+      changed.push({ id: p.id, name: p.name, from: systemQty, to: 0 });
+    }
+    await client.query('COMMIT');
+    res.json({
+      message: `${changed.length} product(s) zeroed`,
+      zeroed: changed.length,
+      already_zero: prod.rows.length - changed.length,
+      products: changed,
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error(err);
+    res.status(500).json({ error: 'Failed to zero stock' });
+  } finally {
+    client.release();
+  }
+});
+
 app.get('/api/customers', requireAuth, async (req, res) => {
   try {
     const result = await pool.query(`
