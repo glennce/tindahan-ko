@@ -313,6 +313,24 @@ async function ensureDB() {
     `);
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_product_components_product ON product_components (product_id)`);
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_product_components_component ON product_components (component_id)`);
+    // POS sugar choice (Timpla coffee: the customer can say "no sugar").
+    // The Timpla backfill runs ONLY the first time the column is created —
+    // otherwise a product whose owner switched the option off would flip
+    // back on at every server restart.
+    await pool.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_name = 'products' AND column_name = 'sugar_option'
+        ) THEN
+          ALTER TABLE products ADD COLUMN sugar_option BOOLEAN NOT NULL DEFAULT FALSE;
+          UPDATE products SET sugar_option = TRUE WHERE name ILIKE 'Timpla %';
+        END IF;
+      END $$;
+    `);
+    // Per-line receipt note (e.g. "No sugar" on a Timpla sale line).
+    await pool.query(`ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS notes TEXT`);
   } catch (e) {
     console.error('ensureDB error', e.message);
   }
@@ -353,6 +371,50 @@ app.get('/api/health', async (req, res) => {
     ...(dbError ? { db_error: dbError } : {}),
   });
 });
+
+// --- Keep-alive (the "cron job") --------------------------------------------
+// Free-tier hosts sleep a service that gets no traffic, and a sleeping API
+// means "Failed to fetch" until someone opens the app. Two pieces cover it:
+//   1. GET /api/cron/keepalive — an UNAUTHENTICATED, near-zero-cost endpoint
+//      for an external scheduler (cron-job.org, UptimeRobot, ...) to ping
+//      every 5–10 minutes. Point your cron job at:
+//          https://<your-api-host>/api/cron/keepalive
+//   2. An in-process interval that pings the database while the process is
+//      alive, so a dead connection shows up in the logs as
+//      "[keepalive] db error: ..." instead of on the cashier's next sale.
+// Cadence: KEEPALIVE_INTERVAL_MS (default 10 min). Off: KEEPALIVE_ENABLED=false.
+const KEEPALIVE_ENABLED = !/^(0|false|off|no)$/i.test(process.env.KEEPALIVE_ENABLED || '');
+const KEEPALIVE_INTERVAL_MS = Math.max(60_000, Number(process.env.KEEPALIVE_INTERVAL_MS) || 10 * 60 * 1000);
+
+app.get('/api/cron/keepalive', (req, res) => {
+  res.json({
+    ok: true,
+    service: 'tindahan-ko',
+    now: new Date().toISOString(),
+    uptime_s: Math.round(process.uptime()),
+  });
+});
+
+function startKeepAlive() {
+  if (!KEEPALIVE_ENABLED) {
+    console.log('keepalive: disabled (KEEPALIVE_ENABLED=false)');
+    return;
+  }
+  const tick = async () => {
+    try {
+      const t = Date.now();
+      await pool.query('SELECT 1');
+      console.log(`[keepalive] db ok (${Date.now() - t}ms)`);
+    } catch (err) {
+      console.error('[keepalive] db error:', err.message);
+    }
+  };
+  setInterval(tick, KEEPALIVE_INTERVAL_MS);
+  console.log(
+    `keepalive: db check every ${Math.round(KEEPALIVE_INTERVAL_MS / 60000)}min · ` +
+    `external cron -> GET /api/cron/keepalive`
+  );
+}
 
 app.post('/api/auth/login', async (req, res) => {
   const { email, password } = req.body;
@@ -515,8 +577,44 @@ function cleanContentUnit(v) {
   return String(v).trim().slice(0, 20);
 }
 
+// Latest repack that PRODUCES each id (e.g. twin pack → single): tells the POS
+// that a product reading "0 in stock" can still be sold by auto-opening its
+// repack source — one whole source unit at a time, same as checkout does.
+// Styro Cups are excluded: they are never auto-opened, so a Timpla with no
+// cups honestly reads as sold out.
+async function autoRepackMap(client, ids) {
+  const map = new Map();
+  if (!ids || ids.length === 0) return map;
+  const r = await client.query(
+    `SELECT DISTINCT ON (rl.dest_product_id)
+            rl.dest_product_id, rl.source_product_id, rl.source_qty, rl.dest_qty,
+            dp.name AS dest_name,
+            sp.name AS source_name, sp.stock_quantity AS source_stock
+     FROM repack_logs rl
+     JOIN products sp ON sp.id = rl.source_product_id
+     JOIN products dp ON dp.id = rl.dest_product_id
+     WHERE rl.dest_product_id = ANY($1)
+       AND rl.source_product_id IS NOT NULL
+       AND rl.source_product_id <> rl.dest_product_id
+       AND rl.source_qty > 0 AND rl.dest_qty > 0
+       AND dp.name !~* 'styro'
+     ORDER BY rl.dest_product_id, rl.created_at DESC, rl.id DESC`,
+    [ids]
+  );
+  for (const row of r.rows) {
+    map.set(Number(row.dest_product_id), {
+      source_id: Number(row.source_product_id),
+      source_name: row.source_name,
+      source_stock: Number(row.source_stock) || 0,
+      yield_per_unit: Math.round((Number(row.dest_qty) / Number(row.source_qty)) * 1000) / 1000,
+    });
+  }
+  return map;
+}
+
 async function withComponents(rows, client = pool) {
   if (rows.length === 0) return rows;
+  const ids = rows.map((r) => r.id);
   const comps = await client.query(
     `SELECT pc.product_id, pc.component_id, pc.quantity,
             p.name, p.stock_quantity, p.cost_price
@@ -524,7 +622,11 @@ async function withComponents(rows, client = pool) {
      JOIN products p ON p.id = pc.component_id
      WHERE pc.product_id = ANY($1)
      ORDER BY pc.id`,
-    [rows.map((r) => r.id)]
+    [ids]
+  );
+  const repack = await autoRepackMap(
+    client,
+    [...new Set([...ids, ...comps.rows.map((c) => c.component_id)])]
   );
   const byProduct = new Map();
   for (const c of comps.rows) {
@@ -535,9 +637,14 @@ async function withComponents(rows, client = pool) {
       quantity: Number(c.quantity),
       stock_quantity: Number(c.stock_quantity),
       cost_price: Number(c.cost_price || 0),
+      auto_repack: repack.get(Number(c.component_id)) || null,
     });
   }
-  return rows.map((r) => ({ ...r, components: byProduct.get(r.id) || [] }));
+  return rows.map((r) => ({
+    ...r,
+    auto_repack: repack.get(Number(r.id)) || null,
+    components: byProduct.get(r.id) || [],
+  }));
 }
 
 // Normalizes + validates the client's component list. Returns:
@@ -715,8 +822,9 @@ app.get('/api/products/:id/associations', requireAuth, async (req, res) => {
 });
 
 app.post('/api/products', requireAuth, requireRole('owner'), async (req, res) => {
-  const { name, sku, category, cost_price, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label, content_qty, content_unit, components } = req.body;
+  const { name, sku, category, cost_price, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label, content_qty, content_unit, components, sugar_option } = req.body;
   const cleanSku = sku && sku.trim() !== '' ? sku.trim() : null;
+  const sugarOption = sugar_option === true || sugar_option === 'true';
   if (!name || selling_price === undefined) {
     return res.status(400).json({ error: 'Name and selling price are required' });
   }
@@ -728,10 +836,10 @@ app.post('/api/products', requireAuth, requireRole('owner'), async (req, res) =>
     // if the form sends something else.
     const effectiveCost = cleaned.length > 0 ? await componentsCost(client, cleaned) : (cost_price || 0);
     const result = await client.query(
-      `INSERT INTO products (name, sku, category, cost_price, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label, content_qty, content_unit)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      `INSERT INTO products (name, sku, category, cost_price, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label, content_qty, content_unit, sugar_option)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
        RETURNING *`,
-      [name, cleanSku, category, effectiveCost, selling_price, stock_quantity || 0, low_stock_threshold || 10, supplier, units_per_pack || null, unit_label || null, cleanContentQty(content_qty), cleanContentUnit(content_unit)]
+      [name, cleanSku, category, effectiveCost, selling_price, stock_quantity || 0, low_stock_threshold || 10, supplier, units_per_pack || null, unit_label || null, cleanContentQty(content_qty), cleanContentUnit(content_unit), sugarOption]
     );
     if (cleaned.length > 0) await replaceComponents(client, result.rows[0].id, cleaned);
     await client.query('COMMIT');
@@ -764,8 +872,9 @@ app.get('/api/products/:id', requireAuth, async (req, res) => {
 
 // Update a product
 app.put('/api/products/:id', requireAuth, requireRole('owner'), async (req, res) => {
-  const { name, sku, category, cost_price, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label, content_qty, content_unit, components } = req.body;
+  const { name, sku, category, cost_price, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label, content_qty, content_unit, components, sugar_option } = req.body;
   const cleanSku = sku && sku.trim() !== '' ? sku.trim() : null;
+  const sugarOption = sugar_option === true || sugar_option === 'true';
   const productId = Number(req.params.id);
   const client = await pool.connect();
   try {
@@ -780,10 +889,10 @@ app.put('/api/products/:id', requireAuth, requireRole('owner'), async (req, res)
        SET name = $1, sku = $2, category = $3,
            cost_price = COALESCE($4, cost_price, 0), selling_price = $5,
            stock_quantity = COALESCE($6, stock_quantity), low_stock_threshold = $7, supplier = $8, units_per_pack = $9, unit_label = $10,
-           content_qty = $11, content_unit = $12
-       WHERE id = $13
+           content_qty = $11, content_unit = $12, sugar_option = $13
+       WHERE id = $14
        RETURNING *`,
-      [name, cleanSku, category, effectiveCost, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label, cleanContentQty(content_qty), cleanContentUnit(content_unit), productId]
+      [name, cleanSku, category, effectiveCost, selling_price, stock_quantity, low_stock_threshold, supplier, units_per_pack, unit_label, cleanContentQty(content_qty), cleanContentUnit(content_unit), sugarOption, productId]
     );
     if (result.rows.length === 0) throw new Error('Product not found');
     if (cleaned) await replaceComponents(client, productId, cleaned);
@@ -946,6 +1055,84 @@ app.delete('/api/customers/:id', requireAuth, async (req, res) => {
   }
 });
 
+// --- Auto-repack at checkout -----------------------------------------------
+// When a sale needs more of something than is on hand (a Timpla needs a
+// Kopiko Blanka Single and the singles hit 0), open the product's repack
+// source — one source unit (one twin pack) at a time — until the shortfall is
+// covered. Only products with repack history qualify ("only the one where we
+// can repack"), and Styro Cups are excluded, so a Timpla with no cups stays
+// sold out instead of opening some random box.
+// Runs inside the sale's own transaction: a failed sale rolls every auto
+// repack back with it. Returns true when it re-costed the destination, so the
+// caller can refresh its cost snapshot before writing the sale line.
+async function autoRepackToCover(client, { destId, destName, shortfall, saleId, userId }) {
+  if (!(shortfall > 0)) return false;
+  if (/styro/i.test(destName || '')) return false; // never auto-open Styro Cups
+
+  // Latest repack that PRODUCED this product (twin pack → single).
+  const pair = await client.query(
+    `SELECT source_product_id, source_qty, dest_qty
+     FROM repack_logs
+     WHERE dest_product_id = $1
+       AND source_product_id IS NOT NULL
+       AND source_product_id <> dest_product_id
+       AND source_qty > 0 AND dest_qty > 0
+     ORDER BY created_at DESC, id DESC
+     LIMIT 1`,
+    [destId]
+  );
+  if (pair.rows.length === 0) return false;
+  const { source_product_id: srcId, source_qty: srcQty, dest_qty: dstQty } = pair.rows[0];
+  // Pieces made by opening ONE source unit.
+  const perStep = Math.round((Number(dstQty) / Number(srcQty)) * 1000) / 1000;
+  if (!(perStep > 0)) return false;
+
+  const srcRes = await client.query(
+    `SELECT id, name, cost_price, stock_quantity FROM products WHERE id = $1 FOR UPDATE`,
+    [srcId]
+  );
+  if (srcRes.rows.length === 0) return false;
+  const source = srcRes.rows[0];
+
+  let remaining = Number(shortfall);
+  let opened = 0;
+  // One twin pack per step; the cap just keeps a malformed ratio from spinning.
+  while (remaining > 0 && Number(source.stock_quantity) >= 1 && opened < 50) {
+    const took = await client.query(
+      `UPDATE products SET stock_quantity = stock_quantity - 1
+       WHERE id = $1 AND stock_quantity >= 1
+       RETURNING stock_quantity`,
+      [srcId]
+    );
+    if (took.rows.length === 0) break;
+    source.stock_quantity = Number(took.rows[0].stock_quantity);
+    opened += 1;
+    remaining -= perStep;
+  }
+  if (opened === 0) return false;
+
+  const made = Math.round(opened * perStep * 1000) / 1000;
+  await client.query(
+    `UPDATE products SET stock_quantity = stock_quantity + $1 WHERE id = $2`,
+    [made, destId]
+  );
+  // Carry the source's cost onto the new pieces — the same default the manual
+  // Repack form uses — so profit math stays right after auto-opening.
+  const srcCost = Number(source.cost_price || 0);
+  let impliedCost = null;
+  if (srcCost > 0) {
+    impliedCost = Math.round((srcCost / perStep) * 10000) / 10000;
+    await client.query(`UPDATE products SET cost_price = $1 WHERE id = $2`, [impliedCost, destId]);
+  }
+  await client.query(
+    `INSERT INTO repack_logs (source_product_id, source_name, source_qty, dest_product_id, dest_name, dest_qty, notes, dest_cost, created_by)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+    [srcId, source.name, opened, destId, destName, made,
+     `Auto-repack — sale #${saleId} · opened ${opened} × ${source.name}`, impliedCost, userId]
+  );
+  return impliedCost !== null;
+}
+
 app.post('/api/sales', requireAuth, async (req, res) => {
   const { customer_id, items, payment_method, amount_tendered, cash_amount, gcash_amount, discount_amount } = req.body;
 
@@ -1006,36 +1193,82 @@ app.post('/api/sales', requireAuth, async (req, res) => {
     for (const item of items) {
     const effectiveUnitPrice = Number(item.unit_price);
     const itemSubtotal = item.quantity * effectiveUnitPrice;
+    // Per-line note (e.g. "No sugar" on a Timpla line).
+    const itemNotes = item.notes == null || String(item.notes).trim() === ''
+      ? null
+      : String(item.notes).trim().slice(0, 120);
 
-    // Snapshot current cost so future restocks don't rewrite this sale's profit.
-    const prodResult = await client.query(
-      `SELECT name, cost_price FROM products WHERE id = $1`,
+    const fetchProduct = () => client.query(
+      `SELECT name, cost_price, stock_quantity FROM products WHERE id = $1`,
       [item.product_id]
     );
-    if (prodResult.rows.length === 0) throw new Error(`Product ${item.product_id} not found`);
-    const productName = prodResult.rows[0].name;
-
     // Combo / prepared products (e.g. brewed coffee in a Styro cup) have
     // components: the receipt keeps one line, but stock moves on each
     // component instead of the combo row (whose own stock is never used).
-    const compResult = await client.query(
-      `SELECT pc.component_id, pc.quantity, p.name, p.cost_price
+    const fetchComponents = () => client.query(
+      `SELECT pc.component_id, pc.quantity, p.name, p.cost_price, p.stock_quantity
        FROM product_components pc
        JOIN products p ON p.id = pc.component_id
        WHERE pc.product_id = $1
        ORDER BY pc.id`,
       [item.product_id]
     );
-    const comps = compResult.rows;
+
+    // Snapshot current cost so future restocks don't rewrite this sale's profit.
+    let prodRows = (await fetchProduct()).rows;
+    if (prodRows.length === 0) throw new Error(`Product ${item.product_id} not found`);
+    const productName = prodRows[0].name;
+    let comps = (await fetchComponents()).rows;
+
+    // Top up anything short by auto-opening its repack source (one twin pack
+    // at a time) BEFORE the cost snapshot below, so the sale is costed at the
+    // price of the pack that was really opened. A Timpla whose component can't
+    // be repacked (e.g. Styro Cup at 0) skips this and fails with the usual
+    // "Not enough stock" error further down.
+    let repacked = false;
+    if (comps.length > 0) {
+      for (const c of comps) {
+        const need = Number(c.quantity) * Number(item.quantity);
+        const have = Number(c.stock_quantity);
+        if (need > have) {
+          const changed = await autoRepackToCover(client, {
+            destId: c.component_id,
+            destName: c.name,
+            shortfall: need - have,
+            saleId: sale.id,
+            userId: req.user.id,
+          });
+          repacked = changed || repacked;
+        }
+      }
+    } else {
+      const need = Number(item.quantity);
+      const have = Number(prodRows[0].stock_quantity);
+      if (need > have) {
+        repacked = await autoRepackToCover(client, {
+          destId: item.product_id,
+          destName: productName,
+          shortfall: need - have,
+          saleId: sale.id,
+          userId: req.user.id,
+        });
+      }
+    }
+    if (repacked) {
+      // The opened pack may have re-costed the destination — re-read both
+      // snapshots so this sale's profit uses the fresh numbers.
+      prodRows = (await fetchProduct()).rows;
+      comps = (await fetchComponents()).rows;
+    }
 
     const costAtSale = comps.length > 0
       ? comps.reduce((sum, c) => sum + Number(c.quantity) * Number(c.cost_price || 0), 0)
-      : Number(prodResult.rows[0].cost_price || 0);
+      : Number(prodRows[0].cost_price || 0);
 
     await client.query(
-      `INSERT INTO sale_items (sale_id, product_id, quantity, unit_price, subtotal, cost_price)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [sale.id, item.product_id, item.quantity, effectiveUnitPrice, itemSubtotal, costAtSale]
+      `INSERT INTO sale_items (sale_id, product_id, quantity, unit_price, subtotal, cost_price, notes)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [sale.id, item.product_id, item.quantity, effectiveUnitPrice, itemSubtotal, costAtSale, itemNotes]
     );
 
       if (comps.length > 0) {
@@ -1439,7 +1672,7 @@ app.get('/api/utang/:customerId/statement', requireAuth, async (req, res) => {
     const itemsBySale = {};
     if (saleIds.length > 0) {
       const items = await pool.query(
-        `SELECT si.sale_id, si.quantity, si.unit_price, si.subtotal,
+        `SELECT si.sale_id, si.quantity, si.unit_price, si.subtotal, si.notes,
                 COALESCE(p.name, 'Deleted product') AS product_name
          FROM sale_items si
          LEFT JOIN products p ON p.id = si.product_id
@@ -1453,6 +1686,7 @@ app.get('/api/utang/:customerId/statement', requireAuth, async (req, res) => {
           quantity: Number(it.quantity),
           unit_price: Number(it.unit_price),
           subtotal: Number(it.subtotal),
+          notes: it.notes || null,
         });
       }
     }
@@ -3988,4 +4222,5 @@ app.post('/api/profit-withdrawals', requireAuth, async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
+  startKeepAlive();
 });

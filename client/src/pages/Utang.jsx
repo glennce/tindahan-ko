@@ -760,7 +760,12 @@ function Utang() {
               <div className="space-y-2 mb-3">
                 {(debtSale.items || []).map((item) => (
                   <div key={item.id} className="flex justify-between text-sm border-t border-outline-variant pt-2">
-                    <span className="text-on-surface">{item.product_name} × {item.quantity}</span>
+                    <span className="text-on-surface">
+                      {item.product_name} × {item.quantity}
+                      {item.notes && (
+                        <span className="block text-xs text-on-surface-variant">{item.notes}</span>
+                      )}
+                    </span>
                     <span className="text-on-surface-variant">₱{Number(item.subtotal).toFixed(2)}</span>
                   </div>
                 ))}

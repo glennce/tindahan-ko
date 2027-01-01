@@ -14,6 +14,32 @@ const SALES_API = '/sales';
 const isCombo = (p) => Array.isArray(p?.components) && p.components.length > 0;
 const comboRecipe = (p) => p.components.map((c) => `${Number(c.quantity)}× ${c.name}`).join(' + ');
 
+// Units really obtainable for a product/ingredient: what's on hand plus what
+// its repack source (e.g. a twin pack) would yield if auto-opened — whole
+// source units only, one twin pack at a time, matching what checkout does.
+const obtainable = (stock, autoRepack) => {
+  const base = Number(stock) || 0;
+  if (!autoRepack) return base;
+  const wholeUnits = Math.floor(Number(autoRepack.source_stock) || 0);
+  const extra = Math.floor(wholeUnits * (Number(autoRepack.yield_per_unit) || 0));
+  return base + Math.max(extra, 0);
+};
+
+// Biggest quantity the cart can hold for this product — components and
+// auto-repack counted — so "Sold Out" here means the server would agree.
+const maxQty = (p) => {
+  if (!p) return 0;
+  if (isCombo(p)) {
+    if (!Array.isArray(p.components) || p.components.length === 0) return 0;
+    return Math.min(
+      ...p.components.map((c) =>
+        Math.floor(obtainable(c.stock_quantity, c.auto_repack) / (Number(c.quantity) || 1))
+      )
+    );
+  }
+  return Math.floor(obtainable(p.stock_quantity, p.auto_repack));
+};
+
 function SalesPOS() {
   const [products, setProducts] = useState([]);
   const [customers, setCustomers] = useState([]);
@@ -29,6 +55,8 @@ function SalesPOS() {
   const moreBtnRef = useRef(null);
   const [moreMenuPos, setMoreMenuPos] = useState({ left: 0, top: 0 });
   const [customerModalOpen, setCustomerModalOpen] = useState(false);
+  // Product waiting for its sugar choice (Timpla coffee) before it enters the cart.
+  const [sugarPrompt, setSugarPrompt] = useState(null);
   const [search, setSearch] = useState('');
   const [activeCategory, setActiveCategory] = useState('All');
   const [discount, setDiscount] = useState('');
@@ -70,8 +98,8 @@ function SalesPOS() {
     return matchesSearch && matchesCategory;
   })
   .sort((a, b) => {
-    const aOut = !isCombo(a) && Number(a.stock_quantity) <= 0 ? 1 : 0;
-    const bOut = !isCombo(b) && Number(b.stock_quantity) <= 0 ? 1 : 0;
+    const aOut = maxQty(a) < 1 ? 1 : 0;
+    const bOut = maxQty(b) < 1 ? 1 : 0;
     if (aOut !== bOut) return aOut - bOut;
     return Number(b.total_sold) - Number(a.total_sold);
   });
@@ -92,13 +120,25 @@ function SalesPOS() {
     // Guard against malformed items — a cart row without an id would never
     // dedupe and would fail on sale submission ("Product undefined not found").
     if (!product || !product.id) return;
-    const combo = isCombo(product);
+    if (maxQty(product) < 1) return;
+    // Sugar choice (Timpla coffee): ask once when the line is first created.
+    // Adding to an existing line keeps the choice already made for it.
+    if (product.sugar_option && !cart.some((item) => item.product_id === product.id)) {
+      setSugarPrompt(product);
+      return;
+    }
+    addLine(product, 'with');
+  };
+
+  const addLine = (product, sugar = 'with') => {
+    const cap = maxQty(product);
+    if (cap < 1) return;
     setCart((prev) => {
       const existing = prev.find((item) => item.product_id === product.id);
       if (existing) {
-        // Don't let the cart quantity exceed what's actually in stock
-        // (combos are unbounded here — their components are checked at checkout)
-        if (!combo && existing.quantity >= product.stock_quantity) return prev;
+        // Don't let the cart quantity exceed what's actually obtainable
+        // (combos are capped by their rarest component, repack included)
+        if (existing.quantity >= cap) return prev;
         return prev.map((item) =>
           item.product_id === product.id ? { ...item, quantity: item.quantity + 1 } : item
         );
@@ -110,13 +150,24 @@ function SalesPOS() {
           name: product.name,
           unit_price: Number(product.selling_price),
           quantity: 1,
-          stock_quantity: combo ? Number.MAX_SAFE_INTEGER : product.stock_quantity,
-          ...(combo ? { components: product.components } : {}),
+          stock_quantity: cap,
+          ...(isCombo(product) ? { components: product.components } : {}),
+          ...(product.sugar_option ? { sugar_option: true, sugar } : {}),
         },
       ];
     });
     loadSuggestions(product);
   };
+
+  // Tap the sugar pill in the cart to switch between with / without.
+  const toggleSugar = (product_id) =>
+    setCart((prev) =>
+      prev.map((item) =>
+        item.product_id === product_id
+          ? { ...item, sugar: item.sugar === 'none' ? 'with' : 'none' }
+          : item
+      )
+    );
 
   // Association-rule mining: ask the server which products were most often
   // bought together with this one (support/confidence/lift from the last 90
@@ -140,9 +191,13 @@ function SalesPOS() {
       prev
         .map((item) => {
           if (item.product_id !== product_id) return item;
+          // Cap against the LIVE product — stock may have moved since the line
+          // was added, and combos count their components + auto-repack.
+          const live = products.find((p) => p.id === product_id);
+          const cap = live ? maxQty(live) : item.stock_quantity;
           const newQty = item.quantity + delta;
-          if (newQty > item.stock_quantity) return item; // block over-adding
-          return { ...item, quantity: newQty };
+          if (newQty > cap) return item; // block over-adding
+          return { ...item, quantity: newQty, stock_quantity: cap };
         })
         .filter((item) => item.quantity > 0) // auto-remove if decremented to 0
     );
@@ -176,13 +231,14 @@ function SalesPOS() {
     setSuggestions(null);
   };
 
-  // Suggestions already in cart or out of stock are hidden; an in-cart
-  // suggestion disappears once added, keeping the strip clean. Combos are
-  // always sellable, so their own (unused) stock never hides them.
+  // Suggestions already in cart or unavailable are hidden; an in-cart
+  // suggestion disappears once added, keeping the strip clean. Availability
+  // counts components and auto-repack, so a Timpla still suggests while its
+  // single is 0 but a twin pack can be opened for it.
   const suggestionItems = suggestions
     ? suggestions.items.filter(
         (s) =>
-          (isCombo(s) || Number(s.stock_quantity) > 0) &&
+          maxQty(s) > 0 &&
           !cart.some((i) => i.product_id === s.id)
       )
     : [];
@@ -234,10 +290,12 @@ function SalesPOS() {
         method: 'POST',
         body: JSON.stringify({
           customer_id: (paymentMethod === 'utang' || (isSplit && splitRemainder > 0.01)) ? Number(customerId) : null,
-          items: cart.map(({ product_id, quantity, unit_price }) => ({
+          items: cart.map(({ product_id, quantity, unit_price, sugar_option, sugar }) => ({
             product_id,
             quantity,
             unit_price,
+            // Only the exception is recorded: default is with sugar.
+            ...(sugar_option && sugar === 'none' ? { notes: 'No sugar' } : {}),
           })),
           payment_method: paymentMethod,
           amount_tendered: isSplit ? splitCash : paymentMethod === 'cash' ? total : null,
@@ -320,9 +378,28 @@ function SalesPOS() {
         <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 lg:gap-4">
           {paginatedProducts.map((product) => {
             const combo = isCombo(product);
-            // Combos are always sellable — the server checks their components
-            // when the sale completes.
-            const outOfStock = !combo && product.stock_quantity <= 0;
+            // Availability counts the combo's components and any auto-repack
+            // source (a twin pack that can be opened one at a time), so a
+            // Timpla only reads "Sold Out" when a piece really can't be had.
+            const cap = maxQty(product);
+            const outOfStock = cap < 1;
+            const missing =
+              combo && outOfStock
+                ? product.components
+                    .filter(
+                      (c) =>
+                        Math.floor(obtainable(c.stock_quantity, c.auto_repack) / (Number(c.quantity) || 1)) < 1
+                    )
+                    .map((c) => c.name)
+                : [];
+            const stockLine = combo
+              ? outOfStock && missing.length > 0
+                ? `Out: ${missing.join(', ')}`
+                : 'Made to order'
+              : formatStock(product) +
+                (!outOfStock && Number(product.stock_quantity) <= 0 && product.auto_repack
+                  ? ' · auto-repack ready'
+                  : '');
             const inCart = cart.find((item) => item.product_id === product.id);
             const cartQty = inCart ? inCart.quantity : 0;
             return (
@@ -342,9 +419,15 @@ function SalesPOS() {
                 <p className="text-primary font-semibold">₱{product.selling_price}</p>
                 <p
                   className="text-on-surface-variant text-sm mb-2"
-                  title={combo ? `Uses: ${comboRecipe(product)}` : undefined}
+                  title={
+                    combo
+                      ? outOfStock && missing.length > 0
+                        ? `Missing: ${missing.join(', ')}`
+                        : `Uses: ${comboRecipe(product)}`
+                      : undefined
+                  }
                 >
-                  {combo ? 'Made to order' : formatStock(product)}
+                  {stockLine}
                 </p>
                 <button
                   disabled={outOfStock}
@@ -451,6 +534,15 @@ function SalesPOS() {
                 <p className="text-[11px] text-on-surface-variant">
                   Made to order — {item.components.map((c) => `${Number(c.quantity)}× ${c.name}`).join(' + ')}
                 </p>
+              )}
+              {item.sugar_option && (
+                <button
+                  onClick={() => toggleSugar(item.product_id)}
+                  title="Tap to switch sugar"
+                  className="mt-1 text-[11px] px-2 py-0.5 rounded-full border border-outline-variant text-on-surface-variant"
+                >
+                  {item.sugar === 'none' ? 'No sugar' : 'With sugar'}
+                </button>
               )}
               <div className="flex justify-between items-center mt-1">
                 <div className="flex items-center gap-2">
@@ -654,6 +746,34 @@ function SalesPOS() {
           ))}
         </div>
       </>
+    )}
+    {sugarPrompt && (
+      <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4">
+        <div className="bg-surface rounded-xl p-4 w-full max-w-xs shadow-lg">
+          <h3 className="font-semibold text-on-surface mb-1">{sugarPrompt.name}</h3>
+          <p className="text-sm text-on-surface-variant mb-3">Sugar for this cup?</p>
+          <div className="flex gap-2">
+            <button
+              onClick={() => { addLine(sugarPrompt, 'with'); setSugarPrompt(null); }}
+              className="flex-1 py-2.5 rounded-lg bg-primary text-on-primary font-medium text-sm"
+            >
+              With sugar
+            </button>
+            <button
+              onClick={() => { addLine(sugarPrompt, 'none'); setSugarPrompt(null); }}
+              className="flex-1 py-2.5 rounded-lg border border-outline-variant text-on-surface font-medium text-sm"
+            >
+              No sugar
+            </button>
+          </div>
+          <button
+            onClick={() => setSugarPrompt(null)}
+            className="w-full mt-2 py-1.5 text-sm text-on-surface-variant"
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
     )}
     <CustomerModal
       isOpen={customerModalOpen}

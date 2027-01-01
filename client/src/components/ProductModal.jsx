@@ -3,7 +3,8 @@ import { useState, useEffect } from 'react';
 const emptyForm = {
   name: '', sku: '', category: '', cost_price: '', selling_price: '',
   stock_quantity: '', low_stock_threshold: '10', supplier: '',
-  units_per_pack: '', unit_label: '', content_qty: '', content_unit: ''
+  units_per_pack: '', unit_label: '', content_qty: '', content_unit: '',
+  sugar_option: false
 };
 
 function ProductModal({ isOpen, onClose, onSave, initialData, knownCategories = [], products = [] }) {
@@ -313,6 +314,23 @@ function ProductModal({ isOpen, onClose, onSave, initialData, knownCategories = 
             </div>
           </div>
           )}
+          {/* Sugar choice at POS (Timpla coffee: customer can say "no sugar") */}
+          <div className="border border-outline-variant rounded-lg p-3 bg-surface-container-low">
+            <label className="flex items-center gap-2 text-sm font-medium text-on-surface">
+              <input
+                type="checkbox"
+                checked={form.sugar_option === true || form.sugar_option === 'true'}
+                onChange={(e) => setForm((prev) => ({ ...prev, sugar_option: e.target.checked }))}
+                className="h-4 w-4"
+              />
+              Ask for sugar choice in POS
+            </label>
+            <p className="text-xs text-on-surface-variant mt-1">
+              For drinks like Timpla coffee: when a cashier adds this to the cart they pick
+              <strong> With sugar</strong> or <strong>No sugar</strong> for that cup. The choice is printed
+              on the transaction line when it's "No sugar".
+            </p>
+          </div>
           <div>
             <label className="text-sm font-medium text-on-surface-variant">Supplier</label>
             <input
